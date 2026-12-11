@@ -463,6 +463,30 @@ teams_parse_media_call_recording_content(const gchar *content)
 	return html;
 }
 
+/* TRUE while a live MessageUpdate is processed. A reaction comes in as one, and
+ * then only the reaction is news. The same "emotions" property is also on
+ * messages read from the history or the conversation poll, where the message
+ * itself has to be shown. */
+static gboolean teams_processing_message_update = FALSE;
+
+/* Keeps a message's text, files and cards, and lists its reactions below it */
+static gchar *
+teams_append_reactions(JsonObject *properties, gchar *html, GString *emotion_text)
+{
+	html = teams_process_files_in_properties(properties, &html);
+	html = teams_process_cards_in_properties(properties, &html);
+	if (emotion_text->len > 0) {
+		gchar *reactions, *temp;
+		g_strchomp(emotion_text->str);
+		reactions = purple_strreplace(emotion_text->str, "\n", "<br>");
+		temp = g_strconcat(html, "<br><i>", reactions, "</i>", NULL);
+		g_free(reactions);
+		g_free(html);
+		html = temp;
+	}
+	return html;
+}
+
 static void
 process_message_resource(TeamsAccount *sa, JsonObject *resource)
 {
@@ -849,11 +873,15 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 						g_string_append_printf(emotion_text, _("%u users reacted with a :%s:\n"), emotion_users_count, emotion_name);
 					}
 					
-					g_free(html);
-					if (emotion_text->str && *emotion_text->str) {
-						html = g_strconcat("<b>", emotion_text->str, "</b>", NULL);
+					if (!teams_processing_message_update && html != NULL && *html) {
+						html = teams_append_reactions(properties, html, emotion_text);
 					} else {
-						html = NULL;
+						g_free(html);
+						if (emotion_text->str && *emotion_text->str) {
+							html = g_strconcat("<b>", emotion_text->str, "</b>", NULL);
+						} else {
+							html = NULL;
+						}
 					}
 					g_string_free(emotion_text, TRUE);
 					
@@ -1203,11 +1231,15 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 						}
 					}
 					
-					g_free(html);
-					if (emotion_text->str && *emotion_text->str) {
-						html = g_strconcat("<b>", emotion_text->str, "</b>", NULL);
+					if (!teams_processing_message_update && html != NULL && *html) {
+						html = teams_append_reactions(properties, html, emotion_text);
 					} else {
-						html = NULL;
+						g_free(html);
+						if (emotion_text->str && *emotion_text->str) {
+							html = g_strconcat("<b>", emotion_text->str, "</b>", NULL);
+						} else {
+							html = NULL;
+						}
 					}
 					g_string_free(emotion_text, TRUE);
 				
@@ -1678,7 +1710,9 @@ teams_process_event_message(TeamsAccount *sa, JsonObject *message)
 	} else if (purple_strequal(resourceType, "MessageUpdate"))
 	{
 		//Message edited
+		teams_processing_message_update = TRUE;
 		process_message_resource(sa, resource);
+		teams_processing_message_update = FALSE;
 	} else {
 		purple_debug_info("teams", "Unknown resourceType '%s'\n", resourceType);
 	}
