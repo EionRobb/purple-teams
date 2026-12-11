@@ -295,11 +295,42 @@ teams_flush_icon_queue_for_account(PurpleAccount *account)
 }
 
 typedef struct SkypeImgMsgContext_ {
-	PurpleConversation *conv;
+	/* The conversation is looked up again by name when the image arrives.
+	 * A pointer kept over the download can be freed meanwhile, and a new
+	 * conversation can get the same address back. */
+	PurpleAccount *account;
+	gchar *conv_name;
+	gboolean conv_is_chat;
 	time_t composetimestamp;
 	gchar* from;
 	gchar *fallback_url;
 } SkypeImgMsgContext;
+
+static SkypeImgMsgContext *
+teams_img_msg_context_new(PurpleConversation *conv, time_t ts, const gchar *from, const gchar *fallback_url)
+{
+	SkypeImgMsgContext *ctx = g_new0(SkypeImgMsgContext, 1);
+	/* conv is NULL for the echo of an image we sent: nothing is written then */
+	if (conv != NULL) {
+		ctx->account = purple_conversation_get_account(conv);
+		ctx->conv_name = g_strdup(purple_conversation_get_name(conv));
+		ctx->conv_is_chat = PURPLE_IS_CHAT_CONVERSATION(conv);
+	}
+	ctx->composetimestamp = ts;
+	ctx->from = g_strdup(from);
+	ctx->fallback_url = g_strdup(fallback_url);
+	return ctx;
+}
+
+static PurpleConversation *
+teams_img_msg_context_find_conv(SkypeImgMsgContext *ctx)
+{
+	if (ctx->conv_name == NULL)
+		return NULL;
+	if (ctx->conv_is_chat)
+		return PURPLE_CONVERSATION(purple_conversations_find_chat_with_account(ctx->conv_name, ctx->account));
+	return PURPLE_CONVERSATION(purple_conversations_find_im_with_account(ctx->conv_name, ctx->account));
+}
 
 /* Limit authenticated images to 20 MiB. */
 #define TEAMS_PROTECTED_IMAGE_MAX_SIZE (20 * 1024 * 1024)
@@ -325,23 +356,24 @@ teams_got_imagemessage(PurpleHttpConnection *http_conn, PurpleHttpResponse *resp
 	PurpleMessageFlags flags = PURPLE_MESSAGE_NO_LOG | PURPLE_MESSAGE_IMAGES;
 	
 	SkypeImgMsgContext *ctx = user_data;
-	PurpleConversation *conv = ctx->conv;
-	PurpleConnection *pc = purple_conversation_get_connection(conv);
-	TeamsAccount *sa = purple_connection_get_protocol_data(pc);
+	PurpleConversation *conv = teams_img_msg_context_find_conv(ctx);
+	PurpleConnection *pc;
+	TeamsAccount *sa;
 	
 	time_t ts = ctx->composetimestamp;
 	gchar* ctx_from = ctx->from;
 	gchar *fallback_url = ctx->fallback_url;
-	ctx->from = NULL;
-	ctx->fallback_url = NULL;
+	g_free(ctx->conv_name);
 	g_free(ctx);
 	
 	// Conversation could have been closed before we retrieved the image
-	if (!purple_conversation_is_valid(conv)) {
+	if (conv == NULL) {
 		g_free(fallback_url);
 		g_free(ctx_from);
 		return;
 	}
+	pc = purple_conversation_get_connection(conv);
+	sa = pc ? purple_connection_get_protocol_data(pc) : NULL;
 	
 	url_text = purple_http_response_get_data(response, &len);
 	
@@ -430,11 +462,7 @@ teams_download_protected_image(TeamsAccount *sa, const gchar *uri, PurpleConvers
     purple_http_request_header_set_printf(request, "Cookie", "skypetoken_asm=%s", sa->skype_token);
     purple_http_request_header_set(request, "Accept", "image/*");
 
-    ctx = g_new(SkypeImgMsgContext, 1);
-    ctx->composetimestamp = ts;
-    ctx->conv = conv;
-    ctx->from = g_strdup(from);
-    ctx->fallback_url = g_strdup(uri);
+    ctx = teams_img_msg_context_new(conv, ts, from, uri);
     purple_http_request(sa->pc, request, teams_got_imagemessage, ctx);
     purple_http_request_unref(request);
     return TRUE;
@@ -484,11 +512,7 @@ teams_download_uri_to_conv(TeamsAccount *sa, const gchar *uri, PurpleConversatio
 	}
 	
 	purple_http_request_header_set(request, "Accept", "image/*");
-	SkypeImgMsgContext *ctx = g_new(SkypeImgMsgContext, 1);
-	ctx->composetimestamp = ts;
-	ctx->conv = conv;
-	ctx->from = g_strdup(from);
-	ctx->fallback_url = NULL;
+	SkypeImgMsgContext *ctx = teams_img_msg_context_new(conv, ts, from, NULL);
 	purple_http_request(sa->pc, request, teams_got_imagemessage, ctx);
 	purple_http_request_unref(request);
 	
@@ -522,11 +546,7 @@ teams_download_moji_to_conv(TeamsAccount *sa, const gchar *text, const gchar *ur
 	purple_http_request_set_keepalive_pool(request, sa->keepalive_pool);
 	purple_http_request_header_set_printf(request, "Cookie", "vdms-skype-token=%s", sa->vdms_token);
 	purple_http_request_header_set(request, "Accept", "image/*");
-	SkypeImgMsgContext *ctx = g_new(SkypeImgMsgContext, 1);
-	ctx->composetimestamp = ts;
-	ctx->conv = conv;
-	ctx->from = g_strdup(from);
-	ctx->fallback_url = NULL;
+	SkypeImgMsgContext *ctx = teams_img_msg_context_new(conv, ts, from, NULL);
 	purple_http_request(sa->pc, request, teams_got_imagemessage, ctx);
 	purple_http_request_unref(request);
 	
