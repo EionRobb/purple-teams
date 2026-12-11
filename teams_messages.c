@@ -27,6 +27,29 @@
 #include "teams_cards.h"
 #include "util.h"
 
+/* The emoji for the reactions the Teams clients offer by default. Any other
+ * key is shown as ":key:", as before. */
+static gchar *
+teams_reaction_emoji(const gchar *key)
+{
+	static const struct { const gchar *key, *emoji; } known[] = {
+		{"like", "\xF0\x9F\x91\x8D"},
+		{"heart", "\xE2\x9D\xA4\xEF\xB8\x8F"},
+		{"laugh", "\xF0\x9F\x98\x86"},
+		{"surprised", "\xF0\x9F\x98\xAE"},
+		{"sad", "\xF0\x9F\x98\xA2"},
+		{"angry", "\xF0\x9F\x98\xA0"},
+	};
+	guint i;
+
+	for (i = 0; key != NULL && i < G_N_ELEMENTS(known); i++) {
+		if (g_str_equal(key, known[i].key)) {
+			return g_strdup(known[i].emoji);
+		}
+	}
+	return g_strdup_printf(":%s:", key ? key : "");
+}
+
 static GString* make_last_timestamp_setting(const gchar *convname) {
 	GString *rv = g_string_new(NULL);
 	g_string_printf(rv, "%s_last_message_timestamp", convname);
@@ -854,7 +877,9 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 						//TODO include a portion of the original string (in html)
 						//TODO list names of users   "users":[{"mri":"8:orgid:..."},{"mri":"..."}]
 						//for (j = 0; j < emotion_users_count; j++) {
-						g_string_append_printf(emotion_text, _("%u users reacted with a :%s:\n"), emotion_users_count, emotion_name);
+						gchar *emoji = teams_reaction_emoji(emotion_name);
+						g_string_append_printf(emotion_text, _("%u users reacted with %s\n"), emotion_users_count, emoji);
+						g_free(emoji);
 					}
 					
 					g_free(html);
@@ -1206,7 +1231,9 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 							
 							if (!teams_is_user_self(sa, buddyid)) {
 								//TODO include a portion of the original string (in html)
-								g_string_append_printf(emotion_text, _("Reacted with a :%s:\n"), emotion_name);
+								gchar *emoji = teams_reaction_emoji(emotion_name);
+								g_string_append_printf(emotion_text, _("Reacted with %s\n"), emoji);
+								g_free(emoji);
 							}
 						}
 					}
