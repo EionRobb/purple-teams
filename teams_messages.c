@@ -122,7 +122,8 @@ teams_find_protected_image_links(TeamsAccount *sa, PurpleConversation *conv, tim
                 continue;
             }
             after = closing + 4;
-            if (!teams_download_uri_to_conv(sa, href, conv, msg_time, msg_who)) {
+            gint cached_id = teams_image_cache_lookup(href);
+            if (cached_id == 0 && !teams_download_uri_to_conv(sa, href, conv, msg_time, msg_who)) {
                 scan = after;
                 g_datalist_clear(&attributes);
                 continue;
@@ -132,6 +133,8 @@ teams_find_protected_image_links(TeamsAccount *sa, PurpleConversation *conv, tim
                 newmsg = g_string_new(NULL);
             if (copy < start)
                 g_string_append_len(newmsg, copy, start - copy);
+            if (cached_id > 0)
+                g_string_append_printf(newmsg, "<img id=\"%d\">", cached_id);
 
             copy = after;
             scan = after;
@@ -174,8 +177,13 @@ teams_find_incoming_img(TeamsAccount *sa, PurpleConversation *conv, time_t msg_t
 			g_string_append_len(newmsg, tmp, start - tmp);
 		
 		itemtype = g_datalist_get_data(&attributes, "itemtype");
-		if (purple_strequal(itemtype, "http://schema.skype.com/AMSImage")) {
-			srcstr = g_datalist_get_data(&attributes, "src");
+		srcstr = g_datalist_get_data(&attributes, "src");
+		if (srcstr != NULL && !purple_strequal(itemtype, "http://schema.skype.com/Emoji") &&
+		    teams_image_cache_lookup(srcstr) > 0) {
+			/* Downloaded with its history: show it in place */
+			g_string_append_printf(newmsg, "<img id=\"%d\">", teams_image_cache_lookup(srcstr));
+			
+		} else if (purple_strequal(itemtype, "http://schema.skype.com/AMSImage")) {
 			if (srcstr != NULL) {
 				teams_download_uri_to_conv(sa, srcstr, conv, msg_time, msg_who);
 			}
@@ -1840,6 +1848,95 @@ teams_get_thread_users(TeamsAccount *sa, const gchar *convname)
 	g_free(url);
 }
 
+/* The image addresses in a message: those teams_find_incoming_img(),
+ * teams_find_protected_image_links() and the RichText/UriObject handling
+ * download. */
+static void
+teams_collect_image_uris(JsonObject *message, GSList **uris)
+{
+	const gchar *messagetype = json_object_get_string_member(message, "messagetype");
+	const gchar *content = json_object_get_string_member(message, "content");
+	const gchar *scan, *start, *end;
+	GData *attributes;
+
+	if (content == NULL || *content == '\0') {
+		return;
+	}
+
+	if (purple_strequal(messagetype, "RichText/UriObject")) {
+		PurpleXmlNode *blob = purple_xmlnode_from_str(content, -1);
+		const gchar *uri = blob ? purple_xmlnode_get_attrib(blob, "url_thumbnail") : NULL;
+		if (uri != NULL) {
+			*uris = g_slist_prepend(*uris, g_strdup(uri));
+		}
+		if (blob != NULL) {
+			purple_xmlnode_free(blob);
+		}
+		return;
+	}
+
+	for (scan = content; purple_markup_find_tag("img", scan, &start, &end, &attributes); scan = end + 1) {
+		const gchar *itemtype = g_datalist_get_data(&attributes, "itemtype");
+		const gchar *src = g_datalist_get_data(&attributes, "src");
+		if (src != NULL && purple_strequal(itemtype, "http://schema.skype.com/AMSImage")) {
+			*uris = g_slist_prepend(*uris, g_strdup(src));
+		}
+		g_datalist_clear(&attributes);
+	}
+	for (scan = content; purple_markup_find_tag("a", scan, &start, &end, &attributes); scan = end + 1) {
+		const gchar *href = g_datalist_get_data(&attributes, "href");
+		if (href != NULL && teams_uri_is_protected_image(href)) {
+			*uris = g_slist_prepend(*uris, g_strdup(href));
+		}
+		g_datalist_clear(&attributes);
+	}
+}
+
+/* History messages held while their images download */
+typedef struct {
+	GSList *messages; /* JsonObject*, ref'd, oldest first */
+} TeamsHistoryBatch;
+
+static void
+teams_history_batch_write(TeamsAccount *sa, gpointer data)
+{
+	TeamsHistoryBatch *batch = data;
+	GSList *l;
+
+	for (l = batch->messages; l != NULL; l = l->next) {
+		if (sa != NULL) {
+			process_message_resource(sa, (JsonObject *) l->data);
+		}
+		json_object_unref((JsonObject *) l->data);
+	}
+	g_slist_free(batch->messages);
+	g_free(batch);
+}
+
+/* Writes history messages (ref'd, oldest first; the list is taken) once
+ * their images are downloaded. Written straight away, an image only arrived
+ * after the whole history and was added at the end of the conversation. */
+static void
+teams_history_batch_process(TeamsAccount *sa, GSList *messages)
+{
+	TeamsHistoryBatch *batch = g_new0(TeamsHistoryBatch, 1);
+	GSList *uris = NULL, *l;
+
+	batch->messages = messages;
+	if (!purple_strequal(purple_core_get_ui(), "BitlBee")) {
+		for (l = messages; l != NULL; l = l->next) {
+			teams_collect_image_uris((JsonObject *) l->data, &uris);
+		}
+	}
+
+	if (uris == NULL) {
+		teams_history_batch_write(sa, batch);
+		return;
+	}
+	teams_prefetch_images(sa, uris, teams_history_batch_write, batch);
+	g_slist_free_full(uris, g_free);
+}
+
 static void
 teams_got_conv_history(TeamsAccount *sa, JsonNode *node, gpointer user_data)
 {
@@ -1854,6 +1951,7 @@ teams_got_conv_history(TeamsAccount *sa, JsonNode *node, gpointer user_data)
 	
 	messages = json_object_get_array_member(obj, "messages");
 	length = json_array_get_length(messages);
+	GSList *batch = NULL;
 	for(index = length - 1; index >= 0; index--)
 	{
 		JsonObject *message = json_array_get_object_element(messages, index);
@@ -1863,9 +1961,10 @@ teams_got_conv_history(TeamsAccount *sa, JsonNode *node, gpointer user_data)
 		// >=, as in teams_got_all_convs(): the cursor is in whole seconds, and the dedup in
 		// process_message_resource() drops a message from that second that was already shown.
 		if (composetimestamp >= since) {
-			process_message_resource(sa, message);
+			batch = g_slist_prepend(batch, json_object_ref(message));
 		}
 	}
+	teams_history_batch_process(sa, g_slist_reverse(batch));
 }
 
 void
@@ -1984,12 +2083,8 @@ teams_got_conv_history_paginated(TeamsAccount *sa, JsonNode *node, gpointer user
 	// order in the chat window, regardless of the order the pages arrived.
 	//
 	fetch->all_messages = g_slist_sort(fetch->all_messages, compare_message_composetime);
-	GSList *l;
-	for (l = fetch->all_messages; l; l = l->next) {
-		process_message_resource(sa, (JsonObject *) l->data);
-		json_object_unref((JsonObject *) l->data);
-	}
-	g_slist_free(fetch->all_messages);
+	teams_history_batch_process(sa, fetch->all_messages); /* takes the list */
+	fetch->all_messages = NULL;
 
 	g_free(fetch->convname);
 	g_free(fetch);

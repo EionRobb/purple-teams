@@ -468,12 +468,195 @@ teams_download_protected_image(TeamsAccount *sa, const gchar *uri, PurpleConvers
     return TRUE;
 }
 
+/* Images downloaded ahead of the history they belong to, so the history can
+ * show each one inside its own message (teams_prefetch_images()). */
+#define TEAMS_IMAGE_CACHE_MAX 300
+#define TEAMS_PREFETCH_TIMEOUT_SECONDS 20
+
+static GHashTable *teams_image_cache = NULL; /* uri -> image store id */
+
+gint
+teams_image_cache_lookup(const gchar *uri)
+{
+	if (teams_image_cache == NULL || uri == NULL) {
+		return 0;
+	}
+	return GPOINTER_TO_INT(g_hash_table_lookup(teams_image_cache, uri));
+}
+
+static void
+teams_image_cache_store(const gchar *uri, const gchar *data, gsize len)
+{
+	PurpleImage *image;
+	gint id;
+
+	if (teams_image_cache == NULL) {
+		teams_image_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	}
+	if (g_hash_table_contains(teams_image_cache, uri)) {
+		return;
+	}
+	/* The ids stay valid in the image store, only the lookup is forgotten */
+	if (g_hash_table_size(teams_image_cache) >= TEAMS_IMAGE_CACHE_MAX) {
+		g_hash_table_remove_all(teams_image_cache);
+	}
+
+	image = purple_image_new_from_data(g_memdup2(data, len), len);
+	id = purple_image_store_add(image);
+	if (id > 0) {
+		g_hash_table_insert(teams_image_cache, g_strdup(uri), GINT_TO_POINTER(id));
+	}
+}
+
+typedef struct {
+	TeamsAccount *sa;
+	guint pending;
+	guint timeout;
+	gboolean finished;
+	TeamsPrefetchDone done;
+	gpointer data;
+} TeamsPrefetch;
+
+typedef struct {
+	TeamsPrefetch *prefetch;
+	gchar *uri;
+	gboolean is_protected;
+} TeamsPrefetchItem;
+
+static void
+teams_prefetch_finish(TeamsPrefetch *prefetch)
+{
+	if (prefetch->finished) {
+		return;
+	}
+	prefetch->finished = TRUE;
+	if (prefetch->timeout) {
+		g_source_remove(prefetch->timeout);
+		prefetch->timeout = 0;
+	}
+	/* The account may have gone away while the images were downloading */
+	prefetch->done(teams_account_is_live(prefetch->sa) ? prefetch->sa : NULL, prefetch->data);
+}
+
+static gboolean
+teams_prefetch_timeout_cb(gpointer user_data)
+{
+	TeamsPrefetch *prefetch = user_data;
+
+	prefetch->timeout = 0;
+	/* Show the history anyway: an image still downloading is added when it
+	 * arrives, as before */
+	teams_prefetch_finish(prefetch);
+	if (prefetch->pending == 0) {
+		g_free(prefetch);
+	}
+	return G_SOURCE_REMOVE;
+}
+
+static void
+teams_prefetch_got_image(PurpleHttpConnection *http_conn, PurpleHttpResponse *response, gpointer user_data)
+{
+	TeamsPrefetchItem *item = user_data;
+	TeamsPrefetch *prefetch = item->prefetch;
+	const gchar *data;
+	gsize len = 0;
+
+	data = purple_http_response_get_data(response, &len);
+	if (data != NULL && len > 0 && purple_http_response_is_successful(response) &&
+	    teams_is_supported_image(data, len) &&
+	    (!item->is_protected || len < TEAMS_PROTECTED_IMAGE_MAX_SIZE)) {
+		teams_image_cache_store(item->uri, data, len);
+	}
+
+	g_free(item->uri);
+	g_free(item);
+
+	prefetch->pending--;
+	if (prefetch->pending == 0) {
+		teams_prefetch_finish(prefetch);
+		g_free(prefetch);
+	}
+}
+
+/* Downloads the images at uris, the same way teams_download_uri_to_conv()
+ * and teams_download_protected_image() do, into teams_image_cache. Calls done
+ * once all of them have arrived or failed, or after
+ * TEAMS_PREFETCH_TIMEOUT_SECONDS; with a NULL account if the account was
+ * closed meanwhile. */
+void
+teams_prefetch_images(TeamsAccount *sa, GSList *uris, TeamsPrefetchDone done, gpointer data)
+{
+	static GRegex *token_uri_regex = NULL;
+	TeamsPrefetch *prefetch = g_new0(TeamsPrefetch, 1);
+	GSList *l;
+
+	prefetch->sa = sa;
+	prefetch->done = done;
+	prefetch->data = data;
+
+	if (token_uri_regex == NULL) {
+		/* The hosts teams_download_uri_to_conv() sends the token to */
+		token_uri_regex = g_regex_new("^https://[^/]*\\.asm\\.skype\\.com/|^https://[^\\.]*\\.asyncgw\\.teams\\.microsoft\\.com/", G_REGEX_OPTIMIZE, 0, NULL);
+	}
+
+	for (l = uris; l != NULL; l = l->next) {
+		const gchar *uri = l->data;
+		gboolean is_protected;
+		PurpleHttpRequest *request;
+		TeamsPrefetchItem *item;
+
+		if (uri == NULL || teams_image_cache_lookup(uri) > 0) {
+			continue;
+		}
+		is_protected = teams_uri_is_protected_image(uri);
+		if (is_protected && (sa->skype_token == NULL || *sa->skype_token == '\0')) {
+			continue;
+		}
+
+		request = purple_http_request_new(uri);
+		purple_http_request_set_keepalive_pool(request, sa->keepalive_pool);
+		if (is_protected) {
+			purple_http_request_set_max_len(request, TEAMS_PROTECTED_IMAGE_MAX_SIZE);
+			purple_http_request_set_max_redirects(request, 0);
+		}
+		if (is_protected || (token_uri_regex != NULL && g_regex_match(token_uri_regex, uri, 0, NULL))) {
+			purple_http_request_header_set_printf(request, "Cookie", "skypetoken_asm=%s", sa->skype_token);
+		}
+		purple_http_request_header_set(request, "Accept", "image/*");
+
+		item = g_new0(TeamsPrefetchItem, 1);
+		item->prefetch = prefetch;
+		item->uri = g_strdup(uri);
+		item->is_protected = is_protected;
+		prefetch->pending++;
+		purple_http_request(sa->pc, request, teams_prefetch_got_image, item);
+		purple_http_request_unref(request);
+	}
+
+	if (prefetch->pending == 0) {
+		teams_prefetch_finish(prefetch);
+		g_free(prefetch);
+		return;
+	}
+	prefetch->timeout = g_timeout_add_seconds(TEAMS_PREFETCH_TIMEOUT_SECONDS, teams_prefetch_timeout_cb, prefetch);
+}
+
 gboolean
 teams_download_uri_to_conv(TeamsAccount *sa, const gchar *uri, PurpleConversation *conv, time_t ts, const gchar* from)
 {
 	gchar *url, *text;
 	PurpleHttpRequest *request;
 	PurpleMessageFlags flags = 0;
+	
+	/* Downloaded with its history: write it now, in order */
+	if (conv != NULL && teams_image_cache_lookup(uri) > 0) {
+		text = g_strdup_printf("<img id=\"%d\">", teams_image_cache_lookup(uri));
+		flags = PURPLE_MESSAGE_NO_LOG | PURPLE_MESSAGE_IMAGES |
+			(teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND : PURPLE_MESSAGE_RECV);
+		purple_conversation_write_img_message(conv, from, text, flags, ts);
+		g_free(text);
+		return TRUE;
+	}
 	
 	text = purple_strreplace(uri, "/imgt1", "/imgpsh_fullsize");
 	url = purple_strreplace(text, "/imgo", "/imgpsh_fullsize");
