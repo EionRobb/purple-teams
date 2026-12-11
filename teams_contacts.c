@@ -91,6 +91,9 @@ static void teams_get_icon_now(PurpleBuddy *buddy);
 static GHashTable *icon_queue_set = NULL;
 static GQueue *icon_download_queue = NULL;
 static guint   icon_queue_timer_id = 0;
+/* Buddies whose icon download is running: the response is only applied to a
+ * buddy still in here, as one removed meanwhile has been freed. */
+static GHashTable *icon_inflight = NULL;
 
 static gboolean
 teams_process_icon_queue(gpointer data)
@@ -132,7 +135,10 @@ teams_get_icon_cb(PurpleHttpConnection *http_conn, PurpleHttpResponse *response,
 	
 	active_icon_downloads--;
 
-	if (!buddy || !purple_http_response_is_successful(response)) {
+	if (!buddy || icon_inflight == NULL || !g_hash_table_remove(icon_inflight, buddy)) {
+		return;
+	}
+	if (!purple_http_response_is_successful(response)) {
 		return;
 	}
 	
@@ -225,6 +231,10 @@ teams_get_icon_now(PurpleBuddy *buddy)
 		purple_http_request_header_set_printf(request, "Cookie", "authtoken=Bearer%%3D%s%%26Origin%%3Dhttps%%3A%%2F%%2F" TEAMS_BASE_ORIGIN_HOST, sa->id_token);
 	}
 	
+	if (icon_inflight == NULL) {
+		icon_inflight = g_hash_table_new(g_direct_hash, g_direct_equal);
+	}
+	g_hash_table_insert(icon_inflight, buddy, buddy);
 	purple_http_request(sa->pc, request, teams_get_icon_cb, buddy);
 	
 	purple_http_request_unref(request);
@@ -262,6 +272,22 @@ teams_get_icon(PurpleBuddy *buddy)
 	// Start the single queue-processing timer if it isn't already running.
 	if (icon_queue_timer_id == 0) {
 		icon_queue_timer_id = g_timeout_add(100, teams_process_icon_queue, NULL);
+	}
+}
+
+/* Called when a buddy is freed: it must not stay queued, and an icon
+ * download running for it must not be applied to it when it finishes. */
+void
+teams_forget_buddy_icon(PurpleBuddy *buddy)
+{
+	if (icon_download_queue != NULL) {
+		g_queue_remove_all(icon_download_queue, buddy);
+	}
+	if (icon_queue_set != NULL) {
+		g_hash_table_remove(icon_queue_set, buddy);
+	}
+	if (icon_inflight != NULL) {
+		g_hash_table_remove(icon_inflight, buddy);
 	}
 }
 
