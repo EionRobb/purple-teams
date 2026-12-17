@@ -61,6 +61,24 @@ static void test_preview_shapes(void)
 		"<font color=\"#808080\">&gt; <b>Caio</b>: a bold move</font><br>ok");
 }
 
+static void test_review_cases(void)
+{
+	/* inline tags don't part a word; blocks do */
+	CHECK_STR(teams_format_reply_quotes(
+		"<blockquote itemtype=\"http://schema.skype.com/Reply\"><strong itemid=\"8:orgid:caio\">Caio</strong>"
+		"<p itemprop=\"preview\">elec<b>tric</b>ity, <span>yes</span>.<br>next</p></blockquote>ok", NULL, NULL),
+		"<font color=\"#808080\">&gt; <b>Caio</b>: electricity, yes. next</font><br>ok");
+	/* a reply inside a forwarded message stays as it was forwarded; a reply after it is formatted */
+	CHECK_STR(teams_format_reply_quotes(
+		"<blockquote itemtype=\"http://schema.skype.com/Forward\"><blockquote itemtype=\"http://schema.skype.com/Reply\">"
+		"<strong itemid=\"8:orgid:ana\">Display Name</strong><p itemprop=\"preview\">in</p></blockquote>fwd</blockquote>"
+		"<blockquote itemtype=\"http://schema.skype.com/Reply\"><strong itemid=\"8:orgid:ana\">Display Name</strong>"
+		"<p itemprop=\"preview\">out</p></blockquote>reply", names, NULL),
+		"<blockquote itemtype=\"http://schema.skype.com/Forward\"><blockquote itemtype=\"http://schema.skype.com/Reply\">"
+		"<strong itemid=\"8:orgid:ana\">Display Name</strong><p itemprop=\"preview\">in</p></blockquote>fwd</blockquote>"
+		"<font color=\"#808080\">&gt; <b>Ana &amp; Bia</b>: out</font><br>reply");
+}
+
 static void test_other_html_kept(void)
 {
 	const char *plain = "<p>no quote here</p>";
@@ -99,6 +117,7 @@ int main(void)
 	test_written_author();
 	test_preview_shapes();
 	test_other_html_kept();
+	test_review_cases();
 	test_placeholder_names();
 	if (failures) {
 		fprintf(stderr, "%d failure(s)\n", failures);

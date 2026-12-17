@@ -43,6 +43,33 @@ tag_attribute(const gchar *tag, gsize len, const gchar *name)
 	return value;
 }
 
+/* Whether the tag starting at tag (after its '<') parts words: a block or a <br>, not inline
+ * formatting like <b> or <span>. */
+static gboolean
+tag_parts_words(const gchar *tag, gsize len)
+{
+	static const gchar *const blocks[] = {
+		"br", "p", "div", "li", "ul", "ol", "tr", "td", "th", "table", "blockquote", "pre",
+		"h1", "h2", "h3", "h4", "h5", "h6", "hr", NULL
+	};
+	gsize name_len = 0;
+	int i;
+
+	if (len > 0 && tag[0] == '/') {
+		tag++;
+		len--;
+	}
+	while (name_len < len && g_ascii_isalnum(tag[name_len])) {
+		name_len++;
+	}
+	for (i = 0; blocks[i] != NULL; i++) {
+		if (strlen(blocks[i]) == name_len && g_ascii_strncasecmp(tag, blocks[i], name_len) == 0) {
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 /* text[0..len) without its tags, whitespace runs made one space. Entities stay as they are, so
  * the result is still safe to put in HTML. */
 static gchar *
@@ -50,20 +77,23 @@ strip_tags(const gchar *text, gsize len)
 {
 	GString *out = g_string_sized_new(len);
 	gboolean in_tag = FALSE, space = FALSE;
-	gsize i;
+	gsize i, tag_start = 0;
 
 	for (i = 0; i < len; i++) {
 		gchar c = text[i];
 		if (in_tag) {
 			if (c == '>') {
 				in_tag = FALSE;
-				/* a block or a <br> between words still parts them */
-				space = TRUE;
+				/* a block or a <br> between words still parts them; <b> and friends don't */
+				if (tag_parts_words(text + tag_start, i - tag_start)) {
+					space = TRUE;
+				}
 			}
 			continue;
 		}
 		if (c == '<') {
 			in_tag = TRUE;
+			tag_start = i + 1;
 			continue;
 		}
 		if (g_ascii_isspace(c)) {
@@ -223,14 +253,15 @@ teams_format_reply_quotes(const gchar *html, TeamsQuoteNameFunc name_for, gpoint
 		if (open_end == NULL) {
 			break;
 		}
-		if (g_strstr_len(start, open_end - start, REPLY_TYPE) == NULL) {
-			g_string_append_len(out, at, open_end + 1 - at);
-			at = open_end + 1;
-			continue;
-		}
 		end = blockquote_end(open_end + 1, &close);
 		if (end == NULL) {
 			break;
+		}
+		if (g_strstr_len(start, open_end - start, REPLY_TYPE) == NULL) {
+			/* another blockquote (a forwarded message...) stays whole, with any reply in it */
+			g_string_append_len(out, at, end - at);
+			at = end;
+			continue;
 		}
 		{
 			gchar *line = quote_line(open_end + 1, close - open_end - 1, name_for, user_data);
