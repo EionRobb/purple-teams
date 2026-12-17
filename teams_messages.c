@@ -3273,7 +3273,7 @@ teams_send_message(TeamsAccount *sa, const gchar *convname, const gchar *message
 
 /* The conversation a message to the buddy who goes to: Notes for ourselves, else their known
  * one-to-one chat (NULL when we have none yet). */
-static const gchar *
+const gchar *
 teams_im_conversation(TeamsAccount *sa, const gchar *who)
 {
 	if (teams_is_user_self(sa, who)) {

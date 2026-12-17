@@ -186,8 +186,8 @@ tests/test_call_sdp: tests/test_call_sdp.c teams_call_sdp.c
 	$(CC) $(CFLAGS) -I. -o $@ $^ $(LDFLAGS) $(shell $(PKG_CONFIG) glib-2.0 --cflags --libs)
 
 # Unit test of the OneDrive file entry (GLib and json-glib only).
-tests/test_onedrive: tests/test_onedrive.c teams_onedrive.c
-	$(CC) $(CFLAGS) -I. -o $@ $^ $(LDFLAGS) $(shell $(PKG_CONFIG) glib-2.0 json-glib-1.0 --cflags --libs)
+tests/test_onedrive: tests/test_onedrive.c teams_onedrive.c teams_onedrive.h
+	$(CC) $(CFLAGS) -I. -o $@ $(filter %.c,$^) $(LDFLAGS) $(shell $(PKG_CONFIG) glib-2.0 json-glib-1.0 --cflags --libs)
 
 check: tests/test_call_sdp tests/test_onedrive
 	./tests/test_call_sdp

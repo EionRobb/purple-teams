@@ -448,6 +448,9 @@ teams_graph_oauth_cb(PurpleHttpConnection *http_conn, PurpleHttpResponse *respon
 		g_free(sa->graph_access_token);
 		sa->graph_access_token = g_strdup(json_object_get_string_member(obj, "access_token"));
 	} else {
+		// an old token would soon be refused: send files the old way until a refresh works
+		g_free(sa->graph_access_token);
+		sa->graph_access_token = NULL;
 		purple_debug_warning("teams", "No Microsoft Graph token: files will be sent the old way\n");
 	}
 
