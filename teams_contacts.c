@@ -65,7 +65,7 @@ static void purple_conversation_write_img_message(
 }
 
 // Check that the conversation hasn't been closed
-static gboolean
+static gboolean G_GNUC_UNUSED
 purple_conversation_is_valid(PurpleConversation *conv)
 {
 	GList *convs = purple_conversations_get_all();
