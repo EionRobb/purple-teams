@@ -349,9 +349,15 @@ teams_message_mentions_self(TeamsAccount *sa, JsonObject *properties)
 	if (encoded == NULL || *encoded == '\0')
 		return FALSE;
 
-	JsonNode *root = json_decode(encoded, -1);
+	JsonParser *parser = json_parser_new();
 	gboolean mentioned = FALSE;
-	if (root != NULL && JSON_NODE_HOLDS_ARRAY(root)) {
+	if (json_parser_load_from_data(parser, encoded, -1, NULL)) {
+		JsonNode *root = json_parser_get_root(parser);
+		if (root == NULL || !JSON_NODE_HOLDS_ARRAY(root)) {
+			g_object_unref(parser);
+			return FALSE;
+		}
+
 		JsonArray *mentions = json_node_get_array(root);
 		for (guint i = 0; i < json_array_get_length(mentions); i++) {
 			JsonNode *entry = json_array_get_element(mentions, i);
@@ -367,8 +373,7 @@ teams_message_mentions_self(TeamsAccount *sa, JsonObject *properties)
 			}
 		}
 	}
-	if (root != NULL)
-		json_node_free(root);
+	g_object_unref(parser);
 
 	return mentioned;
 }
