@@ -340,6 +340,45 @@ teams_clean_chat_name(TeamsAccount *sa, gchar *chatname)
 }
 
 static gboolean
+teams_message_mentions_self(TeamsAccount *sa, JsonObject *properties)
+{
+	if (properties == NULL || !json_object_has_member(properties, "mentions"))
+		return FALSE;
+
+	const gchar *encoded = json_object_get_string_member(properties, "mentions");
+	if (encoded == NULL || *encoded == '\0')
+		return FALSE;
+
+	JsonParser *parser = json_parser_new();
+	gboolean mentioned = FALSE;
+	if (json_parser_load_from_data(parser, encoded, -1, NULL)) {
+		JsonNode *root = json_parser_get_root(parser);
+		if (root == NULL || !JSON_NODE_HOLDS_ARRAY(root)) {
+			g_object_unref(parser);
+			return FALSE;
+		}
+
+		JsonArray *mentions = json_node_get_array(root);
+		for (guint i = 0; i < json_array_get_length(mentions); i++) {
+			JsonNode *entry = json_array_get_element(mentions, i);
+			if (!JSON_NODE_HOLDS_OBJECT(entry))
+				continue;
+
+			JsonObject *mention = json_node_get_object(entry);
+			const gchar *type = json_object_get_string_member(mention, "mentionType");
+			const gchar *mri = json_object_get_string_member(mention, "mri");
+			if (purple_strequal(type, "everyone") || teams_is_user_self(sa, teams_strip_user_prefix(mri))) {
+				mentioned = TRUE;
+				break;
+			}
+		}
+	}
+	g_object_unref(parser);
+
+	return mentioned;
+}
+
+static gboolean
 teams_message_check_whisper(JsonObject *resource, JsonObject *properties)
 {
 	if (properties != NULL) {
@@ -668,7 +707,6 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 		}
 
 		// other properties:
-		// * mentions
 		// * cards
 		// * importance
 		// * subject
@@ -785,6 +823,12 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 				return;
 			}
 
+			PurpleMessageFlags flags = teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND : PURPLE_MESSAGE_RECV;
+			if ((flags & PURPLE_MESSAGE_RECV) && teams_message_mentions_self(sa, properties))
+				flags |= PURPLE_MESSAGE_NICK;
+			if (is_whisper)
+				flags |= PURPLE_MESSAGE_WHISPER;
+
 			// Hard reset cbflags even if user changed settings while someone typing message.
 			cb = purple_chat_conversation_find_user(chatconv, from);
 			if (cb != NULL) {
@@ -834,7 +878,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 			} else if (purple_strequal(messagetype, "RichText/Media_Card")) {
 				gchar *card_html = teams_parse_media_card_content(content);
 				if (card_html != NULL) {
-					purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, (teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND : PURPLE_MESSAGE_RECV) | (is_whisper ? PURPLE_MESSAGE_WHISPER : 0), card_html, composetimestamp);
+					purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, flags, card_html, composetimestamp);
 					g_free(card_html);
 					g_free(convname);
 					g_strfreev(messagetype_parts);
@@ -928,7 +972,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 			if (html != NULL && *html) {
 				teams_find_incoming_img(sa, conv, composetimestamp, from, &html);
 				
-				purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, (teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND : PURPLE_MESSAGE_RECV) | (is_whisper ? PURPLE_MESSAGE_WHISPER : 0), html, composetimestamp);
+				purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, flags, html, composetimestamp);
 				
 				g_free(html);
 			}
