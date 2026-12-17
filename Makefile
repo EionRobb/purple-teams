@@ -80,6 +80,7 @@ C_FILES = \
 	purple-websocket.c \
 	teams_trouter.c \
 	teams_cards.c \
+	teams_onedrive.c \
 	markdown.c \
 	libteams.c 
 PURPLE_COMPAT_FILES := purple2compat/http.c purple2compat/purple-socket.c
@@ -184,8 +185,13 @@ FAILNOPURPLE:
 tests/test_call_sdp: tests/test_call_sdp.c teams_call_sdp.c
 	$(CC) $(CFLAGS) -I. -o $@ $^ $(LDFLAGS) $(shell $(PKG_CONFIG) glib-2.0 --cflags --libs)
 
-check: tests/test_call_sdp
+# Unit test of the OneDrive file entry (GLib and json-glib only).
+tests/test_onedrive: tests/test_onedrive.c teams_onedrive.c
+	$(CC) $(CFLAGS) -I. -o $@ $^ $(LDFLAGS) $(shell $(PKG_CONFIG) glib-2.0 json-glib-1.0 --cflags --libs)
+
+check: tests/test_call_sdp tests/test_onedrive
 	./tests/test_call_sdp
+	./tests/test_onedrive
 
 # Loopback test of the PurpleMedia engine (see docs/CALLING.md): needs libpurple built with
 # voice and video, Farstream and GStreamer; silent (audiotestsrc into fakesink).
@@ -200,5 +206,5 @@ tests/test_pmedia_novv: tests/test_pmedia_novv.c teams_call_pmedia.c teams_call_
 	$(CC) $(CFLAGS) -I. -o $@ $^ $(LDFLAGS) $(shell $(PKG_CONFIG) purple glib-2.0 gio-2.0 gmodule-2.0 gstreamer-1.0 gstreamer-rtp-1.0 --cflags --libs)
 
 clean:
-	rm -f $(TEAMS_TARGET) tests/test_call_sdp tests/test_pmedia_loopback tests/test_pmedia_novv
+	rm -f $(TEAMS_TARGET) tests/test_call_sdp tests/test_onedrive tests/test_pmedia_loopback tests/test_pmedia_novv
 

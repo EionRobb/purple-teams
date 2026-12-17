@@ -910,6 +910,7 @@ teams_close(PurpleConnection *pc)
 	g_free(sa->substrate_access_token);
 	g_free(sa->csa_access_token);
 	g_free(sa->presence_access_token);
+	g_free(sa->graph_access_token);
 	g_free(sa->mt_access_token);
 	g_free(sa->id_token);
 	g_free(sa->refresh_token);
