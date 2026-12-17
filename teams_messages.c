@@ -25,6 +25,7 @@
 #include "teams_contacts.h"
 #include "teams_trouter.h"
 #include "teams_cards.h"
+#include "teams_quote.h"
 #include "util.h"
 
 /* The emoji for the reactions the Teams clients offer by default. Any other
@@ -518,6 +519,54 @@ teams_append_reactions(JsonObject *properties, gchar *html, GString *emotion_tex
 	return html;
 }
 
+/* For teams_format_reply_quotes(): who a reply quotes, when the message only has their MRI */
+typedef struct {
+	TeamsAccount *sa;
+	PurpleChatConversation *chatconv;
+} TeamsQuoteNames;
+
+static gchar *
+teams_quote_name_for(const gchar *mri, gpointer user_data)
+{
+	TeamsQuoteNames *names = user_data;
+	TeamsAccount *sa = names->sa;
+	const gchar *who = teams_strip_user_prefix(mri);
+	PurpleBuddy *buddy;
+	const gchar *name;
+
+	if (who == NULL || *who == '\0') {
+		return NULL;
+	}
+	if (teams_is_user_self(sa, who) && sa->self_display_name && *sa->self_display_name) {
+		return g_strdup(sa->self_display_name);
+	}
+	if (names->chatconv != NULL) {
+		PurpleChatUser *cb = purple_chat_conversation_find_user(names->chatconv, who);
+		name = cb ? purple_chat_user_get_alias(cb) : NULL;
+		if (name && *name && !purple_strequal(name, who)) {
+			return g_strdup(name);
+		}
+	}
+	buddy = purple_blist_find_buddy(sa->account, who);
+	name = buddy ? purple_buddy_get_alias(buddy) : NULL;
+	if (name && *name && !purple_strequal(name, who)) {
+		return g_strdup(name);
+	}
+	name = g_hash_table_lookup(sa->visitor_display_names, who);
+	return g_strdup(name);
+}
+
+/* Writes the reply quote at the start of a message as a line Pidgin can show (issue #79) */
+static gchar *
+teams_format_quotes(TeamsAccount *sa, PurpleChatConversation *chatconv, gchar *html)
+{
+	TeamsQuoteNames names = { sa, chatconv };
+	gchar *formatted = teams_format_reply_quotes(html, teams_quote_name_for, &names);
+
+	g_free(html);
+	return formatted;
+}
+
 static void
 process_message_resource(TeamsAccount *sa, JsonObject *resource)
 {
@@ -869,7 +918,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 					html = purple_markup_escape_text(temp, -1);
 					g_free(temp);
 				} else {
-					html = teams_meify(content, skypeemoteoffset);
+					html = teams_format_quotes(sa, chatconv, teams_meify(content, skypeemoteoffset));
 				}
 
 				if (skypeeditedid && *skypeeditedid) {
@@ -1224,7 +1273,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 						html = purple_markup_escape_text(temp, -1);
 						g_free(temp);
 					} else {
-						html = teams_meify(content, skypeemoteoffset);
+						html = teams_format_quotes(sa, NULL, teams_meify(content, skypeemoteoffset));
 					}
 				}
 
