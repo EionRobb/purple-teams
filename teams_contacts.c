@@ -31,6 +31,10 @@
 #include "util.h"
 #include "xfer.h"
 #include "image-store.h"
+#include "teams_onedrive.h"
+
+#include <glib/gstdio.h>
+#include <stdio.h>
 
 static void purple_conversation_write_system_message_ts(
 		PurpleConversation *conv, const gchar *msg, PurpleMessageFlags flags,
@@ -82,7 +86,30 @@ typedef struct {
 	gchar *id;
 	TeamsAccount *sa;
 	gboolean is_image; // send as an inline AMSImage picture, not a File.1 attachment
+	/* sending a file through OneDrive (teams_onedrive_send) */
+	PurpleHttpConnection *conn; // the request running for it, cancelled with the transfer
+	gboolean cancelled;
+	FILE *fp;
+	gchar *folder;              // the chat files folder's id
+	gchar *upload_url;          // the upload session, for files past TEAMS_ONEDRIVE_SIMPLE_MAX
+	goffset chunk_start;        // the part being uploaded
+	gsize chunk_len;
+	JsonObject *item;           // the uploaded driveItem
+	JsonObject *link;           // its sharing link
+	gboolean folder_retried;    // the folder was made meanwhile by another transfer: listed again
+	guint resumes;              // times the upload session was asked where to go on
 } TeamsFileTransfer;
+
+/* Seeks to an offset that may be past 2 GiB. */
+static int
+teams_fseek(FILE *fp, goffset offset)
+{
+#ifdef _WIN32
+	return _fseeki64(fp, offset, SEEK_SET);
+#else
+	return fseeko(fp, offset, SEEK_SET);
+#endif
+}
 
 static guint active_icon_downloads = 0;
 
@@ -879,6 +906,21 @@ teams_free_xfer(PurpleXfer *xfer)
 	swft = purple_xfer_get_protocol_data(xfer);
 	g_return_if_fail(swft != NULL);
 	
+	if (swft->conn != NULL) {
+		// its callback is run by the cancel, and sees the transfer is going
+		PurpleHttpConnection *conn = swft->conn;
+		swft->conn = NULL;
+		swft->cancelled = TRUE;
+		purple_http_conn_cancel(conn);
+	}
+	if (swft->fp != NULL)
+		fclose(swft->fp);
+	if (swft->item != NULL)
+		json_object_unref(swft->item);
+	if (swft->link != NULL)
+		json_object_unref(swft->link);
+	g_free(swft->folder);
+	g_free(swft->upload_url);
 	if (swft->info != NULL)
 		json_object_unref(swft->info);
 	g_free(swft->url);
@@ -1260,6 +1302,538 @@ teams_got_object_for_file(PurpleHttpConnection *http_conn, PurpleHttpResponse *r
 	
 }
 
+#ifndef ENABLE_TEAMS_PERSONAL
+/* Files other than pictures go through OneDrive, as Teams sends them (see teams_onedrive.h):
+ *   1. find the chat files folder at the top of the OneDrive, or make it;
+ *   2. upload the file there, in one request up to 4 MB, else in an upload session in chunks;
+ *   3. read the item's SharePoint ids, let the people in the chat read it (invite), read the
+ *      drive's address for its site;
+ *   4. send a message whose properties.files holds the entry for it. */
+
+static void teams_onedrive_upload(TeamsFileTransfer *swft);
+
+/* Whom a file sent to who is shared with: the other person, or ourselves in Notes. */
+static const gchar *
+teams_onedrive_member(TeamsAccount *sa, const gchar *who)
+{
+	if (teams_is_user_self(sa, who) || purple_strequal(who, "48:notes")) {
+		return sa->username;
+	}
+	return who;
+}
+
+static void teams_onedrive_send_chunk(TeamsFileTransfer *swft);
+static void teams_onedrive_send(TeamsFileTransfer *swft);
+
+static void
+teams_onedrive_fail(TeamsFileTransfer *swft, const gchar *what, PurpleHttpResponse *resp)
+{
+	PurpleXfer *xfer = swft->xfer;
+	gchar *message;
+	const gchar *detail = NULL;
+	JsonObject *obj = NULL;
+
+	if (resp != NULL) {
+		gsize len;
+		const gchar *data = purple_http_response_get_data(resp, &len);
+		obj = json_decode_object(data, len);
+		if (obj != NULL && json_object_has_member(obj, "error")) {
+			JsonObject *error = json_object_get_object_member(obj, "error");
+			if (error != NULL && json_object_has_member(error, "message")) {
+				detail = json_object_get_string_member(error, "message");
+			}
+		}
+		if (detail == NULL) {
+			detail = purple_http_response_get_error(resp);
+		}
+	}
+	if (detail != NULL && *detail) {
+		message = g_strdup_printf("%s: %s", what, detail);
+	} else if (resp != NULL) {
+		message = g_strdup_printf("%s: HTTP %d", what, purple_http_response_get_code(resp));
+	} else {
+		message = g_strdup(what);
+	}
+	if (obj != NULL) {
+		json_object_unref(obj);
+	}
+
+	purple_debug_error("teams", "Sending %s through OneDrive: %s\n", purple_xfer_get_filename(xfer), message);
+	purple_xfer_error(purple_xfer_get_xfer_type(xfer), swft->sa->account, swft->from, message);
+	g_free(message);
+	// frees swft through the cancel_send callback (teams_free_xfer); then drop the reference
+	// teams_xfer_send_init took, as the other ends of a transfer do
+	purple_xfer_cancel_local(xfer);
+	purple_xfer_unref(xfer);
+}
+
+/* The start of each OneDrive callback: the JSON of a successful answer (unref it), or NULL when
+ * the transfer was cancelled or has just been failed with what. */
+static JsonObject *
+teams_onedrive_answer(TeamsFileTransfer *swft, PurpleHttpResponse *resp, const gchar *what)
+{
+	const gchar *data;
+	gsize len;
+	JsonObject *obj;
+
+	swft->conn = NULL;
+	if (swft->cancelled) {
+		return NULL;
+	}
+	if (!purple_http_response_is_successful(resp)) {
+		teams_onedrive_fail(swft, what, resp);
+		return NULL;
+	}
+	data = purple_http_response_get_data(resp, &len);
+	obj = json_decode_object(data, len);
+	if (obj == NULL) {
+		teams_onedrive_fail(swft, what, resp);
+	}
+	return obj;
+}
+
+/* Starts request for swft. The HTTP code may run the callback before it returns (an address it
+ * can't use), and the callback may end the transfer: only a transfer still going keeps conn. */
+static void
+teams_onedrive_start(TeamsFileTransfer *swft, PurpleHttpRequest *request, PurpleHttpCallback callback)
+{
+	PurpleXfer *xfer = swft->xfer;
+	PurpleHttpConnection *conn;
+
+	purple_xfer_ref(xfer);
+	conn = purple_http_request(swft->sa->pc, request, callback, swft);
+	if (purple_xfer_get_protocol_data(xfer) == swft && !swft->cancelled && purple_http_conn_is_running(conn)) {
+		swft->conn = conn;
+	}
+	purple_xfer_unref(xfer);
+	purple_http_request_unref(request);
+}
+
+/* Whether url is one the Graph token may go to: an https address on Graph itself. */
+static gboolean
+teams_onedrive_is_graph_url(const gchar *url)
+{
+	return url != NULL && g_str_has_prefix(url, TEAMS_GRAPH_URL "/");
+}
+
+/* Whether url is an https address with a host (an upload session's). */
+static gboolean
+teams_onedrive_is_https_url(const gchar *url)
+{
+	return url != NULL && g_str_has_prefix(url, "https://") && url[8] != '\0' && url[8] != '/';
+}
+
+static void
+teams_onedrive_request_prefer(TeamsFileTransfer *swft, const gchar *method, const gchar *url, JsonObject *body, const gchar *prefer, PurpleHttpCallback callback)
+{
+	TeamsAccount *sa = swft->sa;
+	PurpleHttpRequest *request;
+
+	if (!teams_onedrive_is_graph_url(url)) {
+		teams_onedrive_fail(swft, _("Failed to read your OneDrive"), NULL);
+		return;
+	}
+	request = purple_http_request_new(url);
+	purple_http_request_set_method(request, method);
+	purple_http_request_set_keepalive_pool(request, sa->keepalive_pool);
+	// the token goes to Graph only, not where a redirect points
+	purple_http_request_set_max_redirects(request, 0);
+	purple_http_request_header_set_printf(request, "Authorization", "Bearer %s", sa->graph_access_token);
+	purple_http_request_header_set(request, "Accept", "application/json");
+	if (prefer != NULL) {
+		purple_http_request_header_set(request, "Prefer", prefer);
+	}
+	if (body != NULL) {
+		gchar *post = teams_jsonobj_to_string(body);
+		purple_http_request_header_set(request, "Content-Type", "application/json");
+		purple_http_request_set_contents(request, post, -1);
+		g_free(post);
+	}
+	teams_onedrive_start(swft, request, callback);
+}
+
+static void
+teams_onedrive_request(TeamsFileTransfer *swft, const gchar *method, const gchar *url, JsonObject *body, PurpleHttpCallback callback)
+{
+	teams_onedrive_request_prefer(swft, method, url, body, NULL, callback);
+}
+
+static const gchar *
+teams_onedrive_string(JsonObject *obj, const gchar *name)
+{
+	if (obj == NULL || !json_object_has_member(obj, name)) {
+		return NULL;
+	}
+	return json_object_get_string_member(obj, name);
+}
+
+static void
+teams_onedrive_got_drive(PurpleHttpConnection *http_conn, PurpleHttpResponse *response, gpointer user_data)
+{
+	TeamsFileTransfer *swft = user_data;
+	PurpleXfer *xfer = swft->xfer;
+	JsonObject *drive = teams_onedrive_answer(swft, response, _("Failed to share the file"));
+	JsonObject *entry;
+	JsonArray *files;
+	gchar *site, *files_str;
+
+	if (drive == NULL) {
+		return;
+	}
+	site = teams_onedrive_site_url(teams_onedrive_string(drive, "webUrl"));
+	entry = teams_onedrive_file_entry(swft->item, swft->link, site);
+	files = json_array_new();
+	json_array_add_object_element(files, entry);
+	files_str = teams_jsonarr_to_string(files);
+
+	if (teams_send_im_files(swft->sa, swft->from, files_str)) {
+		purple_xfer_set_bytes_sent(xfer, purple_xfer_get_size(xfer));
+		purple_xfer_set_completed(xfer, TRUE);
+		teams_free_xfer(xfer);
+		purple_xfer_unref(xfer);
+	} else {
+		teams_onedrive_fail(swft, _("There is no chat with this person yet: send them a message first"), NULL);
+	}
+
+	g_free(files_str);
+	json_array_unref(files);
+	g_free(site);
+	json_object_unref(drive);
+}
+
+static void
+teams_onedrive_shared(PurpleHttpConnection *http_conn, PurpleHttpResponse *response, gpointer user_data)
+{
+	TeamsFileTransfer *swft = user_data;
+	JsonObject *answer = teams_onedrive_answer(swft, response, _("Failed to share the file"));
+
+	if (answer == NULL) {
+		return;
+	}
+	swft->link = teams_onedrive_invite_permission(answer);
+	json_object_unref(answer);
+	if (swft->link == NULL) {
+		teams_onedrive_fail(swft, _("Failed to share the file"), response);
+		return;
+	}
+	teams_onedrive_request(swft, "GET", TEAMS_GRAPH_URL "/me/drive?$select=webUrl", NULL, teams_onedrive_got_drive);
+}
+
+static void
+teams_onedrive_got_item(PurpleHttpConnection *http_conn, PurpleHttpResponse *response, gpointer user_data)
+{
+	TeamsFileTransfer *swft = user_data;
+	JsonObject *item = teams_onedrive_answer(swft, response, _("Failed to share the file"));
+	JsonObject *body;
+	gchar *url;
+	const gchar *member;
+
+	if (item == NULL) {
+		return;
+	}
+	if (swft->item != NULL) {
+		json_object_unref(swft->item);
+	}
+	swft->item = item;
+
+	/* the people in the chat can read it, and nobody else: what Teams does, with a "specific
+	 * people" link for the message. In Notes that is ourselves (we get the link all the same). */
+	member = teams_onedrive_member(swft->sa, swft->from);
+	body = teams_onedrive_invite_body(teams_onedrive_object_id(member));
+	url = g_strdup_printf(TEAMS_GRAPH_URL "/me/drive/items/%s/invite", purple_url_encode(teams_onedrive_string(item, "id")));
+	teams_onedrive_request_prefer(swft, "POST", url, body, "getDefaultLink", teams_onedrive_shared);
+	g_free(url);
+	json_object_unref(body);
+}
+
+/* The upload is done: item is the new driveItem. */
+static void
+teams_onedrive_uploaded(TeamsFileTransfer *swft, JsonObject *item)
+{
+	const gchar *id = teams_onedrive_string(item, "id");
+	gchar *url;
+
+	if (swft->fp != NULL) {
+		fclose(swft->fp);
+		swft->fp = NULL;
+	}
+	if (id == NULL) {
+		json_object_unref(item);
+		teams_onedrive_fail(swft, _("Failed to upload the file"), NULL);
+		return;
+	}
+	purple_xfer_set_bytes_sent(swft->xfer, purple_xfer_get_size(swft->xfer));
+	purple_xfer_update_progress(swft->xfer);
+	url = g_strdup_printf(TEAMS_GRAPH_URL "/me/drive/items/%s?$select=id,name,webUrl,sharepointIds", purple_url_encode(id));
+	json_object_unref(item);
+	teams_onedrive_request(swft, "GET", url, NULL, teams_onedrive_got_item);
+	g_free(url);
+}
+
+/* Gives the HTTP request the bytes of the part being uploaded, read from where they are in the
+ * file (so a request the HTTP code retries reads them again). */
+static void
+teams_onedrive_read(PurpleHttpConnection *con, gchar *buf, size_t offset, size_t len, gpointer user_data, PurpleHttpContentReaderCb cb)
+{
+	TeamsFileTransfer *swft = user_data;
+	goffset left = (goffset) swft->chunk_len - (goffset) offset;
+	size_t want = left < (goffset) len ? (size_t) MAX(left, 0) : len;
+	size_t got = 0;
+
+	if (want > 0 && teams_fseek(swft->fp, swft->chunk_start + (goffset) offset) == 0) {
+		got = fread(buf, 1, want, swft->fp);
+	}
+	purple_xfer_set_bytes_sent(swft->xfer, swft->chunk_start + offset + got);
+	purple_xfer_update_progress(swft->xfer);
+	cb(con, got == want, offset + got >= swft->chunk_len, got);
+}
+
+/* Sends file[start .. start+len) to url with method; callback gets the answer. */
+static void
+teams_onedrive_put(TeamsFileTransfer *swft, const gchar *url, goffset start, gsize len, gboolean authorize, PurpleHttpCallback callback)
+{
+	TeamsAccount *sa = swft->sa;
+	PurpleHttpRequest *request;
+	goffset total = purple_xfer_get_size(swft->xfer);
+
+	if (authorize ? !teams_onedrive_is_graph_url(url) : !teams_onedrive_is_https_url(url)) {
+		teams_onedrive_fail(swft, _("Failed to upload the file"), NULL);
+		return;
+	}
+	request = purple_http_request_new(url);
+	swft->chunk_start = start;
+	swft->chunk_len = len;
+	purple_http_request_set_method(request, "PUT");
+	purple_http_request_set_keepalive_pool(request, sa->keepalive_pool);
+	purple_http_request_set_timeout(request, 600);
+	purple_http_request_set_max_redirects(request, 0);
+	if (authorize) {
+		purple_http_request_header_set_printf(request, "Authorization", "Bearer %s", sa->graph_access_token);
+	} else {
+		// an upload session's address carries its own authorization
+		purple_http_request_header_set_printf(request, "Content-Range", "bytes %" G_GINT64_FORMAT "-%" G_GINT64_FORMAT "/%" G_GINT64_FORMAT,
+			(gint64) start, (gint64) (start + len - 1), (gint64) total);
+	}
+	purple_http_request_header_set(request, "Content-Type", "application/octet-stream");
+	purple_http_request_header_set_printf(request, "Content-Length", "%" G_GSIZE_FORMAT, len);
+	purple_http_request_set_contents_reader(request, teams_onedrive_read, len, swft);
+	purple_http_request_set_http11(request, TRUE);
+	teams_onedrive_start(swft, request, callback);
+}
+
+static void
+teams_onedrive_put_done(PurpleHttpConnection *http_conn, PurpleHttpResponse *response, gpointer user_data)
+{
+	TeamsFileTransfer *swft = user_data;
+	JsonObject *item = teams_onedrive_answer(swft, response, _("Failed to upload the file"));
+
+	if (item != NULL) {
+		teams_onedrive_uploaded(swft, item);
+	}
+}
+
+/* The upload session says which bytes it still wants: go on from the first. */
+static void
+teams_onedrive_got_status(PurpleHttpConnection *http_conn, PurpleHttpResponse *response, gpointer user_data)
+{
+	TeamsFileTransfer *swft = user_data;
+	JsonObject *status = teams_onedrive_answer(swft, response, _("Failed to upload the file"));
+	JsonArray *ranges;
+	const gchar *range = NULL;
+	gchar *end = NULL;
+	gint64 next;
+
+	if (status == NULL) {
+		return;
+	}
+	ranges = json_object_has_member(status, "nextExpectedRanges") ? json_object_get_array_member(status, "nextExpectedRanges") : NULL;
+	if (ranges != NULL && json_array_get_length(ranges) > 0) {
+		range = json_array_get_string_element(ranges, 0);
+	}
+	next = range ? g_ascii_strtoll(range, &end, 10) : -1;
+	json_object_unref(status);
+	if (end == range || next < 0 || next >= (gint64) purple_xfer_get_size(swft->xfer)) {
+		teams_onedrive_fail(swft, _("Failed to upload the file"), NULL);
+		return;
+	}
+	purple_debug_info("teams", "Upload session wants bytes from %" G_GINT64_FORMAT " on\n", next);
+	swft->chunk_start = (goffset) next;
+	teams_onedrive_send_chunk(swft);
+}
+
+static void
+teams_onedrive_chunk_done(PurpleHttpConnection *http_conn, PurpleHttpResponse *response, gpointer user_data)
+{
+	TeamsFileTransfer *swft = user_data;
+	JsonObject *answer;
+	goffset next;
+
+	if (!swft->cancelled && purple_http_response_get_code(response) == 416 && swft->resumes < 3) {
+		/* the part was stored already (a request the HTTP code sent again after a lost
+		 * answer): the session says where to go on */
+		PurpleHttpRequest *request = purple_http_request_new(swft->upload_url);
+		swft->conn = NULL;
+		swft->resumes++;
+		purple_http_request_set_keepalive_pool(request, swft->sa->keepalive_pool);
+		purple_http_request_set_max_redirects(request, 0);
+		purple_http_request_header_set(request, "Accept", "application/json");
+		teams_onedrive_start(swft, request, teams_onedrive_got_status);
+		return;
+	}
+	answer = teams_onedrive_answer(swft, response, _("Failed to upload the file"));
+	if (answer == NULL) {
+		return;
+	}
+	next = swft->chunk_start + swft->chunk_len;
+	if (next >= (goffset) purple_xfer_get_size(swft->xfer)) {
+		// the last part's answer is the driveItem
+		teams_onedrive_uploaded(swft, answer);
+		return;
+	}
+	json_object_unref(answer);
+	swft->chunk_start = next;
+	teams_onedrive_send_chunk(swft);
+}
+
+static void
+teams_onedrive_send_chunk(TeamsFileTransfer *swft)
+{
+	goffset total = purple_xfer_get_size(swft->xfer);
+	gsize len = (gsize) MIN((goffset) TEAMS_ONEDRIVE_CHUNK, total - swft->chunk_start);
+
+	teams_onedrive_put(swft, swft->upload_url, swft->chunk_start, len, FALSE, teams_onedrive_chunk_done);
+}
+
+static void
+teams_onedrive_got_session(PurpleHttpConnection *http_conn, PurpleHttpResponse *response, gpointer user_data)
+{
+	TeamsFileTransfer *swft = user_data;
+	JsonObject *session = teams_onedrive_answer(swft, response, _("Failed to upload the file"));
+	const gchar *upload_url;
+
+	if (session == NULL) {
+		return;
+	}
+	upload_url = teams_onedrive_string(session, "uploadUrl");
+	if (!teams_onedrive_is_https_url(upload_url)) {
+		json_object_unref(session);
+		teams_onedrive_fail(swft, _("Failed to upload the file"), response);
+		return;
+	}
+	swft->upload_url = g_strdup(upload_url);
+	json_object_unref(session);
+	swft->chunk_start = 0;
+	teams_onedrive_send_chunk(swft);
+}
+
+static void
+teams_onedrive_upload(TeamsFileTransfer *swft)
+{
+	PurpleXfer *xfer = swft->xfer;
+	goffset size = purple_xfer_get_size(xfer);
+	gchar *folder = g_strdup(purple_url_encode(swft->folder));
+	gchar *name = g_strdup(purple_url_encode(purple_xfer_get_filename(xfer)));
+	gchar *path = g_strdup_printf(TEAMS_GRAPH_URL "/me/drive/items/%s:/%s:", folder, name);
+
+	swft->fp = g_fopen(purple_xfer_get_local_filename(xfer), "rb");
+	if (swft->fp == NULL) {
+		teams_onedrive_fail(swft, _("Failed to read the file"), NULL);
+	} else {
+		purple_xfer_start(xfer, -1, NULL, 0);
+		if (size <= TEAMS_ONEDRIVE_SIMPLE_MAX) {
+			// a name in use gets a number, as when Teams sends it
+			gchar *url = g_strconcat(path, "/content?%40microsoft.graph.conflictBehavior=rename", NULL);
+			teams_onedrive_put(swft, url, 0, (gsize) size, TRUE, teams_onedrive_put_done);
+			g_free(url);
+		} else {
+			JsonObject *body = json_object_new();
+			JsonObject *item = json_object_new();
+			gchar *url = g_strconcat(path, "/createUploadSession", NULL);
+			json_object_set_string_member(item, "@microsoft.graph.conflictBehavior", "rename");
+			json_object_set_object_member(body, "item", item);
+			teams_onedrive_request(swft, "POST", url, body, teams_onedrive_got_session);
+			json_object_unref(body);
+			g_free(url);
+		}
+	}
+	g_free(path);
+	g_free(name);
+	g_free(folder);
+}
+
+static void
+teams_onedrive_made_folder(PurpleHttpConnection *http_conn, PurpleHttpResponse *response, gpointer user_data)
+{
+	TeamsFileTransfer *swft = user_data;
+	JsonObject *folder;
+
+	if (!swft->cancelled && purple_http_response_get_code(response) == 409 && !swft->folder_retried) {
+		// another transfer made it first: find it, as the first time
+		swft->conn = NULL;
+		swft->folder_retried = TRUE;
+		teams_onedrive_send(swft);
+		return;
+	}
+	folder = teams_onedrive_answer(swft, response, _("Failed to make the chat files folder"));
+	if (folder == NULL) {
+		return;
+	}
+	swft->folder = g_strdup(teams_onedrive_string(folder, "id"));
+	json_object_unref(folder);
+	if (swft->folder == NULL) {
+		teams_onedrive_fail(swft, _("Failed to make the chat files folder"), response);
+		return;
+	}
+	teams_onedrive_upload(swft);
+}
+
+static void
+teams_onedrive_got_children(PurpleHttpConnection *http_conn, PurpleHttpResponse *response, gpointer user_data)
+{
+	TeamsFileTransfer *swft = user_data;
+	JsonObject *page = teams_onedrive_answer(swft, response, _("Failed to read your OneDrive"));
+	JsonArray *children;
+	guint i, len;
+	const gchar *next;
+
+	if (page == NULL) {
+		return;
+	}
+	children = json_object_has_member(page, "value") ? json_object_get_array_member(page, "value") : NULL;
+	len = children ? json_array_get_length(children) : 0;
+	for (i = 0; i < len; i++) {
+		JsonObject *child = json_array_get_object_element(children, i);
+		if (child != NULL && json_object_has_member(child, "folder") &&
+		    teams_onedrive_is_chat_folder(teams_onedrive_string(child, "name"))) {
+			swft->folder = g_strdup(teams_onedrive_string(child, "id"));
+			break;
+		}
+	}
+
+	next = teams_onedrive_string(page, "@odata.nextLink");
+	if (swft->folder != NULL) {
+		teams_onedrive_upload(swft);
+	} else if (next != NULL) {
+		teams_onedrive_request(swft, "GET", next, NULL, teams_onedrive_got_children);
+	} else {
+		// Teams makes it on the first file sent: so do we
+		JsonObject *body = json_object_new();
+		json_object_set_string_member(body, "name", TEAMS_ONEDRIVE_CHAT_FOLDER);
+		json_object_set_object_member(body, "folder", json_object_new());
+		json_object_set_string_member(body, "@microsoft.graph.conflictBehavior", "fail");
+		teams_onedrive_request(swft, "POST", TEAMS_GRAPH_URL "/me/drive/root/children", body, teams_onedrive_made_folder);
+		json_object_unref(body);
+	}
+	json_object_unref(page);
+}
+
+static void
+teams_onedrive_send(TeamsFileTransfer *swft)
+{
+	teams_onedrive_request(swft, "GET", TEAMS_GRAPH_URL "/me/drive/root/children?$select=id,name,folder&$top=200", NULL, teams_onedrive_got_children);
+}
+#endif // !ENABLE_TEAMS_PERSONAL
+
 static void
 teams_xfer_send_init(PurpleXfer *xfer)
 {
@@ -1286,6 +1860,22 @@ teams_xfer_send_init(PurpleXfer *xfer)
 			g_ascii_strcasecmp(dot, ".jpeg") == 0 || g_ascii_strcasecmp(dot, ".gif") == 0 ||
 			g_ascii_strcasecmp(dot, ".webp") == 0 || g_ascii_strcasecmp(dot, ".bmp") == 0);
 	}
+
+#ifndef ENABLE_TEAMS_PERSONAL
+	// other files go to OneDrive and into the message's properties.files, as Teams sends them
+	// (a File.1 URIObject shows as "Unsupported Content", issue #80). Without a Graph token,
+	// to someone there is no chat with yet (the old way starts one), or to someone without a work
+	// account id to share with, the old way below.
+	if (!swft->is_image && sa->graph_access_token != NULL && teams_im_conversation(sa, swft->from) != NULL &&
+	    teams_onedrive_object_id(teams_onedrive_member(sa, swft->from)) != NULL) {
+		json_array_unref(userpermissions);
+		json_object_unref(permissions);
+		json_object_unref(obj);
+		g_free(basename);
+		teams_onedrive_send(swft);
+		return;
+	}
+#endif
 
 	json_object_set_string_member(obj, "type", swft->is_image ? "pish/image" : "sharing/file");
 	json_object_set_string_member(obj, "filename", basename);

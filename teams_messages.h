@@ -30,6 +30,11 @@ gint teams_send_im(PurpleConnection *pc,
 #endif
 );
 
+/* Sends a message that only carries files: files is its properties.files (a JSON array as a
+ * string). FALSE when there is no chat with who yet. */
+const gchar *teams_im_conversation(TeamsAccount *sa, const gchar *who);
+gboolean teams_send_im_files(TeamsAccount *sa, const gchar *who, const gchar *files);
+
 gint teams_chat_send(PurpleConnection *pc, gint id, 
 #if PURPLE_VERSION_CHECK(3, 0, 0)
 PurpleMessage *msg

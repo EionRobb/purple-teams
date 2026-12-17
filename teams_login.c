@@ -17,6 +17,7 @@
  */
 
 #include "teams_login.h"
+#include "teams_onedrive.h"
 #include "teams_util.h"
 #include "teams_contacts.h"	/* Personal/TFL: teams_get_friend_list (mt-token re-fetch) */
 #include "http.h"
@@ -430,6 +431,33 @@ teams_presence_oauth_cb(PurpleHttpConnection *http_conn, PurpleHttpResponse *res
 	json_object_unref(obj);
 }
 
+#ifndef ENABLE_TEAMS_PERSONAL
+static void
+teams_graph_oauth_cb(PurpleHttpConnection *http_conn, PurpleHttpResponse *response, gpointer user_data)
+{
+	TeamsAccount *sa = user_data;
+	JsonObject *obj;
+	const gchar *raw_response;
+	gsize response_len;
+
+	raw_response = purple_http_response_get_data(response, &response_len);
+	obj = json_decode_object(raw_response, response_len);
+
+	if (purple_http_response_is_successful(response) && obj && json_object_has_member(obj, "access_token"))
+	{
+		g_free(sa->graph_access_token);
+		sa->graph_access_token = g_strdup(json_object_get_string_member(obj, "access_token"));
+	} else {
+		// an old token would soon be refused: send files the old way until a refresh works
+		g_free(sa->graph_access_token);
+		sa->graph_access_token = NULL;
+		purple_debug_warning("teams", "No Microsoft Graph token: files will be sent the old way\n");
+	}
+
+	if (obj) json_object_unref(obj);
+}
+#endif
+
 static void
 teams_csa_oauth_cb(PurpleHttpConnection *http_conn, PurpleHttpResponse *response, gpointer user_data)
 {
@@ -582,6 +610,7 @@ teams_oauth_refresh_services(TeamsAccount *sa)
 	teams_oauth_refresh_token_for_resource(sa, "https://substrate.office.com", teams_substrate_oauth_cb);
 	teams_oauth_refresh_token_for_resource(sa, "https://" TEAMS_PRESENCE_HOST, teams_presence_oauth_cb);
 	teams_oauth_refresh_token_for_resource(sa, "https://chatsvcagg.teams.microsoft.com", teams_csa_oauth_cb);
+	teams_oauth_refresh_token_for_resource(sa, TEAMS_GRAPH_RESOURCE, teams_graph_oauth_cb);
 #endif // ENABLE_TEAMS_PERSONAL
 	
 }

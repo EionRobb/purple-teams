@@ -256,6 +256,7 @@ struct _TeamsAccount {
 	gchar *substrate_access_token;
 	gchar *csa_access_token;
 	gchar *presence_access_token;
+	gchar *graph_access_token; // Microsoft Graph: OneDrive, for sending files
 	struct _TeamsConnection *poll_conn;
 	GHashTable *calendar_reminder_timeouts;
 	guint calendar_poll_timeout;

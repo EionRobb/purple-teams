@@ -3190,8 +3190,10 @@ teams_sent_message_cb(TeamsAccount *sa, JsonNode *node, gpointer user_data)
 
 static void teams_conversation_check_message_for_images(TeamsAccount *sa, const gchar *convname, gchar *message);
 
+/* Sends message to convname; files, when given, is the properties.files of the message (a JSON
+ * array as a string), and the message may then be empty. */
 static void
-teams_send_message(TeamsAccount *sa, const gchar *convname, const gchar *message)
+teams_send_message_full(TeamsAccount *sa, const gchar *convname, const gchar *message, const gchar *files)
 {
 	gchar *post, *url;
 	JsonObject *obj;
@@ -3211,8 +3213,10 @@ teams_send_message(TeamsAccount *sa, const gchar *convname, const gchar *message
 	//stripped = purple_strreplace(message, "<br>", "\r\n");
 	stripped = g_strdup(message);
 	
-	teams_conversation_check_message_for_images(sa, convname, stripped);
-	if (!stripped || !*stripped) {
+	if (stripped && *stripped) {
+		teams_conversation_check_message_for_images(sa, convname, stripped);
+	}
+	if ((!stripped || !*stripped) && files == NULL) {
 		// Nothing to send
 		g_free(url);
 		g_free(clientmessageid_str);
@@ -3243,6 +3247,11 @@ teams_send_message(TeamsAccount *sa, const gchar *convname, const gchar *message
 	if (g_str_has_prefix(message, "/me ")) {
 		json_object_set_string_member(obj, "skypeemoteoffset", "4"); //Why is this a string :(
 	}
+	if (files != NULL) {
+		JsonObject *properties = json_object_new();
+		json_object_set_string_member(properties, "files", files);
+		json_object_set_object_member(obj, "properties", properties);
+	}
 	
 	post = teams_jsonobj_to_string(obj);
 	
@@ -3254,6 +3263,45 @@ teams_send_message(TeamsAccount *sa, const gchar *convname, const gchar *message
 	g_free(stripped);
 	
 	g_hash_table_insert(sa->sent_messages_hash, clientmessageid_str, clientmessageid_str);
+}
+
+static void
+teams_send_message(TeamsAccount *sa, const gchar *convname, const gchar *message)
+{
+	teams_send_message_full(sa, convname, message, NULL);
+}
+
+/* The conversation a message to the buddy who goes to: Notes for ourselves, else their known
+ * one-to-one chat (NULL when we have none yet). */
+const gchar *
+teams_im_conversation(TeamsAccount *sa, const gchar *who)
+{
+	if (teams_is_user_self(sa, who)) {
+		// Fake internal app for self-messages
+		return "48:notes";
+	}
+	
+	if (TEAMS_BUDDY_IS_NOTIFICATIONS(who)) {
+		return who;
+	}
+	/* Personal/TFL: consumer/TFL 1:1 chats flow through the Teams THREAD model
+	 * (19:uni01_...@thread.v2), same as corporate — NOT the legacy Skype peer-to-peer
+	 * "8:<user>" form, which the consumer backend (chatsvc/consumer) 404s. Resolve the
+	 * buddy to its known 1:1 thread; if we haven't learned it yet, the caller falls back to
+	 * teams_initiate_chat(), which creates/redirects to the uniquerosterthread. */
+	return g_hash_table_lookup(sa->buddy_to_chat_lookup, who);
+}
+
+gboolean
+teams_send_im_files(TeamsAccount *sa, const gchar *who, const gchar *files)
+{
+	const gchar *convname = teams_im_conversation(sa, who);
+
+	if (convname == NULL) {
+		return FALSE;
+	}
+	teams_send_message_full(sa, convname, "", files);
+	return TRUE;
 }
 
 
@@ -3305,20 +3353,9 @@ const gchar *who, const gchar *message, PurpleMessageFlags flags)
 	const gchar *convname;
 
 	if (teams_is_user_self(sa, who)) {
-		// Fake internal app for self-messages
 		who = "48:notes";
 	}
-	
-	if (TEAMS_BUDDY_IS_NOTIFICATIONS(who)) {
-		convname = who;
-	} else {
-		/* Personal/TFL: consumer/TFL 1:1 chats flow through the Teams THREAD model
-		 * (19:uni01_...@thread.v2), same as corporate — NOT the legacy Skype peer-to-peer
-		 * "8:<user>" form, which the consumer backend (chatsvc/consumer) 404s. Resolve the
-		 * buddy to its known 1:1 thread; if we haven't learned it yet, fall through to
-		 * teams_initiate_chat() below, which creates/redirects to the uniquerosterthread. */
-		convname = g_hash_table_lookup(sa->buddy_to_chat_lookup, who);
-	}
+	convname = teams_im_conversation(sa, who);
 
 	//convname should be like
 	//19:{guid of user1}_{guid of user2}@unq.gpl.spaces
