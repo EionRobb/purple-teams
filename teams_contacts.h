@@ -22,6 +22,7 @@
 #include "libteams.h"
 
 void teams_get_icon(PurpleBuddy *buddy);
+void teams_forget_buddy_icon(PurpleBuddy *buddy);
 void teams_flush_icon_queue_for_account(PurpleAccount *account);
 gboolean teams_uri_is_protected_image(const gchar *uri);
 typedef void (*TeamsPrefetchDone)(TeamsAccount *sa, gpointer data);

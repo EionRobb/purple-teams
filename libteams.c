@@ -431,6 +431,8 @@ void
 teams_buddy_free(PurpleBuddy *buddy)
 {
 	TeamsBuddy *sbuddy = purple_buddy_get_protocol_data(buddy);
+	
+	teams_forget_buddy_icon(buddy);
 	if (sbuddy != NULL)
 	{
 		purple_buddy_set_protocol_data(buddy, NULL);
