@@ -66,6 +66,59 @@ member_object(JsonObject *obj, const gchar *name)
 	return JSON_NODE_HOLDS_OBJECT(node) ? json_node_get_object(node) : NULL;
 }
 
+const gchar *
+teams_onedrive_object_id(const gchar *mri)
+{
+	if (mri == NULL) {
+		return NULL;
+	}
+	if (g_str_has_prefix(mri, "8:")) {
+		mri += 2;
+	}
+	if (!g_str_has_prefix(mri, "orgid:") || mri[6] == '\0') {
+		return NULL;
+	}
+	return mri + 6;
+}
+
+JsonObject *
+teams_onedrive_invite_body(const gchar *object_id)
+{
+	JsonObject *body = json_object_new();
+	JsonObject *recipient = json_object_new();
+	JsonArray *recipients = json_array_new();
+	JsonArray *roles = json_array_new();
+
+	json_object_set_string_member(recipient, "objectId", object_id);
+	json_array_add_object_element(recipients, recipient);
+	json_array_add_string_element(roles, "read");
+	json_object_set_array_member(body, "recipients", recipients);
+	json_object_set_array_member(body, "roles", roles);
+	json_object_set_boolean_member(body, "requireSignIn", TRUE);
+	json_object_set_boolean_member(body, "sendInvitation", FALSE);
+	return body;
+}
+
+JsonObject *
+teams_onedrive_invite_permission(JsonObject *answer)
+{
+	JsonArray *value;
+	JsonNode *first;
+
+	if (answer == NULL || !json_object_has_member(answer, "value")) {
+		return NULL;
+	}
+	value = json_object_get_array_member(answer, "value");
+	if (value == NULL || json_array_get_length(value) == 0) {
+		return NULL;
+	}
+	first = json_array_get_element(value, 0);
+	if (first == NULL || !JSON_NODE_HOLDS_OBJECT(first)) {
+		return NULL;
+	}
+	return json_object_ref(json_node_get_object(first));
+}
+
 JsonObject *
 teams_onedrive_file_entry(JsonObject *item, JsonObject *link, const gchar *site)
 {
@@ -82,6 +135,7 @@ teams_onedrive_file_entry(JsonObject *item, JsonObject *link, const gchar *site)
 	const gchar *site_id = member_string(ids, "siteId");
 	const gchar *share_url = member_string(link_link, "webUrl");
 	const gchar *share_id = member_string(link, "id");
+	const gchar *scope = member_string(link_link, "scope");
 	const gchar *dot;
 	gchar *ext;
 
@@ -112,7 +166,7 @@ teams_onedrive_file_entry(JsonObject *item, JsonObject *link, const gchar *site)
 	json_object_set_string_member(entry, "state", "active");
 	json_object_set_string_member(entry, "objectUrl", url);
 	json_object_set_string_member(entry, "providerData", "");
-	json_object_set_string_member(entry, "permissionScope", "organization");
+	json_object_set_string_member(entry, "permissionScope", scope && *scope ? scope : "users");
 	json_object_set_object_member(entry, "botFileProperties", json_object_new());
 	json_object_set_null_member(entry, "chicletBreadcrumbs");
 

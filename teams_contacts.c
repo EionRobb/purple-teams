@@ -1306,11 +1306,22 @@ teams_got_object_for_file(PurpleHttpConnection *http_conn, PurpleHttpResponse *r
 /* Files other than pictures go through OneDrive, as Teams sends them (see teams_onedrive.h):
  *   1. find the chat files folder at the top of the OneDrive, or make it;
  *   2. upload the file there, in one request up to 4 MB, else in an upload session in chunks;
- *   3. read the item's SharePoint ids, share it with the organization (createLink), read the
+ *   3. read the item's SharePoint ids, let the people in the chat read it (invite), read the
  *      drive's address for its site;
  *   4. send a message whose properties.files holds the entry for it. */
 
 static void teams_onedrive_upload(TeamsFileTransfer *swft);
+
+/* Whom a file sent to who is shared with: the other person, or ourselves in Notes. */
+static const gchar *
+teams_onedrive_member(TeamsAccount *sa, const gchar *who)
+{
+	if (teams_is_user_self(sa, who) || purple_strequal(who, "48:notes")) {
+		return sa->username;
+	}
+	return who;
+}
+
 static void teams_onedrive_send_chunk(TeamsFileTransfer *swft);
 static void teams_onedrive_send(TeamsFileTransfer *swft);
 
@@ -1413,7 +1424,7 @@ teams_onedrive_is_https_url(const gchar *url)
 }
 
 static void
-teams_onedrive_request(TeamsFileTransfer *swft, const gchar *method, const gchar *url, JsonObject *body, PurpleHttpCallback callback)
+teams_onedrive_request_prefer(TeamsFileTransfer *swft, const gchar *method, const gchar *url, JsonObject *body, const gchar *prefer, PurpleHttpCallback callback)
 {
 	TeamsAccount *sa = swft->sa;
 	PurpleHttpRequest *request;
@@ -1429,6 +1440,9 @@ teams_onedrive_request(TeamsFileTransfer *swft, const gchar *method, const gchar
 	purple_http_request_set_max_redirects(request, 0);
 	purple_http_request_header_set_printf(request, "Authorization", "Bearer %s", sa->graph_access_token);
 	purple_http_request_header_set(request, "Accept", "application/json");
+	if (prefer != NULL) {
+		purple_http_request_header_set(request, "Prefer", prefer);
+	}
 	if (body != NULL) {
 		gchar *post = teams_jsonobj_to_string(body);
 		purple_http_request_header_set(request, "Content-Type", "application/json");
@@ -1436,6 +1450,12 @@ teams_onedrive_request(TeamsFileTransfer *swft, const gchar *method, const gchar
 		g_free(post);
 	}
 	teams_onedrive_start(swft, request, callback);
+}
+
+static void
+teams_onedrive_request(TeamsFileTransfer *swft, const gchar *method, const gchar *url, JsonObject *body, PurpleHttpCallback callback)
+{
+	teams_onedrive_request_prefer(swft, method, url, body, NULL, callback);
 }
 
 static const gchar *
@@ -1485,12 +1505,17 @@ static void
 teams_onedrive_shared(PurpleHttpConnection *http_conn, PurpleHttpResponse *response, gpointer user_data)
 {
 	TeamsFileTransfer *swft = user_data;
-	JsonObject *link = teams_onedrive_answer(swft, response, _("Failed to share the file"));
+	JsonObject *answer = teams_onedrive_answer(swft, response, _("Failed to share the file"));
 
-	if (link == NULL) {
+	if (answer == NULL) {
 		return;
 	}
-	swft->link = link;
+	swft->link = teams_onedrive_invite_permission(answer);
+	json_object_unref(answer);
+	if (swft->link == NULL) {
+		teams_onedrive_fail(swft, _("Failed to share the file"), response);
+		return;
+	}
 	teams_onedrive_request(swft, "GET", TEAMS_GRAPH_URL "/me/drive?$select=webUrl", NULL, teams_onedrive_got_drive);
 }
 
@@ -1501,6 +1526,7 @@ teams_onedrive_got_item(PurpleHttpConnection *http_conn, PurpleHttpResponse *res
 	JsonObject *item = teams_onedrive_answer(swft, response, _("Failed to share the file"));
 	JsonObject *body;
 	gchar *url;
+	const gchar *member;
 
 	if (item == NULL) {
 		return;
@@ -1510,12 +1536,12 @@ teams_onedrive_got_item(PurpleHttpConnection *http_conn, PurpleHttpResponse *res
 	}
 	swft->item = item;
 
-	// people in the organization can open and edit it, as with a file sent from Teams
-	body = json_object_new();
-	json_object_set_string_member(body, "type", "edit");
-	json_object_set_string_member(body, "scope", "organization");
-	url = g_strdup_printf(TEAMS_GRAPH_URL "/me/drive/items/%s/createLink", purple_url_encode(teams_onedrive_string(item, "id")));
-	teams_onedrive_request(swft, "POST", url, body, teams_onedrive_shared);
+	/* the people in the chat can read it, and nobody else: what Teams does, with a "specific
+	 * people" link for the message. In Notes that is ourselves (we get the link all the same). */
+	member = teams_onedrive_member(swft->sa, swft->from);
+	body = teams_onedrive_invite_body(teams_onedrive_object_id(member));
+	url = g_strdup_printf(TEAMS_GRAPH_URL "/me/drive/items/%s/invite", purple_url_encode(teams_onedrive_string(item, "id")));
+	teams_onedrive_request_prefer(swft, "POST", url, body, "getDefaultLink", teams_onedrive_shared);
 	g_free(url);
 	json_object_unref(body);
 }
@@ -1838,8 +1864,10 @@ teams_xfer_send_init(PurpleXfer *xfer)
 #ifndef ENABLE_TEAMS_PERSONAL
 	// other files go to OneDrive and into the message's properties.files, as Teams sends them
 	// (a File.1 URIObject shows as "Unsupported Content", issue #80). Without a Graph token,
-	// or to someone there is no chat with yet (the old way starts one), the old way below.
-	if (!swft->is_image && sa->graph_access_token != NULL && teams_im_conversation(sa, swft->from) != NULL) {
+	// to someone there is no chat with yet (the old way starts one), or to someone without a work
+	// account id to share with, the old way below.
+	if (!swft->is_image && sa->graph_access_token != NULL && teams_im_conversation(sa, swft->from) != NULL &&
+	    teams_onedrive_object_id(teams_onedrive_member(sa, swft->from)) != NULL) {
 		json_array_unref(userpermissions);
 		json_object_unref(permissions);
 		json_object_unref(obj);

@@ -1,6 +1,6 @@
 /* Files sent the way Teams sends them: the file goes to the sender's OneDrive, in the chat files
- * folder ("Microsoft Teams Chat Files", named in the user's language), shared with a link people
- * in the organization can open and edit, and the message carries it in properties.files. The
+ * folder ("Microsoft Teams Chat Files", named in the user's language), shared read-only with the
+ * people in the chat (a "specific people" link), and the message carries it in properties.files. The
  * recipients' Teams shows it as a file card; a File.1 <URIObject> on the old Skype media service
  * shows as "Unsupported Content", or as its XML (issue #80).
  *
@@ -30,9 +30,21 @@ gboolean teams_onedrive_is_chat_folder(const gchar *name);
  * ".../personal/you/". */
 gchar *teams_onedrive_site_url(const gchar *drive_web_url);
 
+/* The AAD object id in a user's MRI ("8:orgid:<id>" or "orgid:<id>"), or NULL for anyone else
+ * (a personal account, a bot...). */
+const gchar *teams_onedrive_object_id(const gchar *mri);
+
+/* The body of POST .../items/{item}/invite that lets object_id read the file, as Teams does for
+ * the people in the chat: no mail, sign-in needed. Sent with "Prefer: getDefaultLink", it answers
+ * {"value": [permission]}, the permission with a "specific people" link. */
+JsonObject *teams_onedrive_invite_body(const gchar *object_id);
+
+/* The permission in an invite's answer (a new reference), or NULL. */
+JsonObject *teams_onedrive_invite_permission(JsonObject *answer);
+
 /* The entry Teams puts in properties.files for a shared file, from the uploaded driveItem (with
- * id, name, webUrl and sharepointIds), the permission createLink made (id and link.webUrl) and the
- * site from teams_onedrive_site_url(). */
+ * id, name, webUrl and sharepointIds), the permission the invite made (id, link.webUrl and
+ * link.scope) and the site from teams_onedrive_site_url(). */
 JsonObject *teams_onedrive_file_entry(JsonObject *item, JsonObject *link, const gchar *site);
 
 #endif

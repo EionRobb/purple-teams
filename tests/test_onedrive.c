@@ -53,7 +53,9 @@ static void test_entry(void)
 		"{\"id\":\"01X\",\"name\":\"Report Q3.XLSX\","
 		"\"webUrl\":\"https://c-my.sharepoint.com/personal/a_c_com/Documents/Microsoft%20Teams%20Chat%20Files/Report%20Q3.XLSX\","
 		"\"sharepointIds\":{\"listItemUniqueId\":\"u-1\",\"siteId\":\"s-1\"}}");
-	JsonObject *link = parse("{\"id\":\"p-1\",\"link\":{\"webUrl\":\"https://c-my.sharepoint.com/:x:/g/personal/a_c_com/E1\"}}");
+	JsonObject *answer = parse("{\"value\":[{\"id\":\"p-1\",\"roles\":[\"read\"],"
+		"\"link\":{\"scope\":\"users\",\"type\":\"view\",\"webUrl\":\"https://c-my.sharepoint.com/:x:/g/personal/a_c_com/E1\"}}]}");
+	JsonObject *link = teams_onedrive_invite_permission(answer);
 	JsonObject *entry = teams_onedrive_file_entry(item, link, "https://c-my.sharepoint.com/personal/a_c_com/");
 	JsonObject *file_info = json_object_get_object_member(entry, "fileInfo");
 
@@ -65,7 +67,7 @@ static void test_entry(void)
 	CHECK_STR(json_object_get_string_member(entry, "type"), "xlsx");
 	CHECK_STR(json_object_get_string_member(entry, "id"), "u-1");
 	CHECK_STR(json_object_get_string_member(entry, "itemid"), "u-1");
-	CHECK_STR(json_object_get_string_member(entry, "permissionScope"), "organization");
+	CHECK_STR(json_object_get_string_member(entry, "permissionScope"), "users");
 	CHECK_STR(json_object_get_string_member(entry, "baseUrl"), "https://c-my.sharepoint.com/personal/a_c_com/");
 	CHECK_STR(json_object_get_string_member(entry, "objectUrl"),
 		"https://c-my.sharepoint.com/personal/a_c_com/Documents/Microsoft%20Teams%20Chat%20Files/Report%20Q3.XLSX");
@@ -84,15 +86,43 @@ static void test_entry(void)
 	CHECK_STR(json_object_get_string_member(entry, "fileType"), "");
 	CHECK_STR(json_object_get_string_member(entry, "baseUrl"), "");
 	CHECK(json_object_get_null_member(json_object_get_object_member(entry, "fileInfo"), "shareId"));
+	CHECK_STR(json_object_get_string_member(entry, "permissionScope"), "users");
 	json_object_unref(entry);
 
 	json_object_unref(link);
+	json_object_unref(answer);
 	json_object_unref(item);
+}
+
+static void test_invite(void)
+{
+	JsonObject *body = teams_onedrive_invite_body("oid-1");
+	JsonArray *recipients = json_object_get_array_member(body, "recipients");
+	JsonObject *empty = parse("{\"value\":[]}");
+
+	CHECK_STR(teams_onedrive_object_id("8:orgid:oid-1"), "oid-1");
+	CHECK_STR(teams_onedrive_object_id("orgid:oid-1"), "oid-1");
+	CHECK(teams_onedrive_object_id("8:live:ana") == NULL);
+	CHECK(teams_onedrive_object_id("28:bot") == NULL);
+	CHECK(teams_onedrive_object_id("orgid:") == NULL);
+	CHECK(teams_onedrive_object_id(NULL) == NULL);
+
+	CHECK(json_array_get_length(recipients) == 1);
+	CHECK_STR(json_object_get_string_member(json_array_get_object_element(recipients, 0), "objectId"), "oid-1");
+	CHECK_STR(json_array_get_string_element(json_object_get_array_member(body, "roles"), 0), "read");
+	CHECK(json_object_get_boolean_member(body, "requireSignIn"));
+	CHECK(!json_object_get_boolean_member(body, "sendInvitation"));
+	CHECK(teams_onedrive_invite_permission(empty) == NULL);
+	CHECK(teams_onedrive_invite_permission(NULL) == NULL);
+
+	json_object_unref(empty);
+	json_object_unref(body);
 }
 
 int main(void)
 {
 	test_chat_folder();
+	test_invite();
 	test_site_url();
 	test_entry();
 	if (failures) {
