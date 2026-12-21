@@ -187,6 +187,7 @@ purple_chat_conversation_find_user(PurpleChatConversation *chat, const char *nam
 }
 #define purple_chat_user_get_flags(cb)     purple_conv_chat_user_get_flags(g_dataset_get_data((cb), "chat"), (cb)->name)
 #define purple_chat_user_set_flags(cb, f)  purple_conv_chat_user_set_flags(g_dataset_get_data((cb), "chat"), (cb)->name, (f))
+#define purple_chat_user_get_alias(cb)     ((cb)->alias)
 static inline void
 purple_chat_user_set_alias(PurpleChatUser *cb, const gchar *alias)
 {
