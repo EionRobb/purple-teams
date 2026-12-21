@@ -25,6 +25,7 @@
 #include "teams_contacts.h"
 #include "teams_trouter.h"
 #include "teams_cards.h"
+#include "teams_quote.h"
 #include "util.h"
 
 /* The emoji for the reactions the Teams clients offer by default. Any other
@@ -340,6 +341,45 @@ teams_clean_chat_name(TeamsAccount *sa, gchar *chatname)
 }
 
 static gboolean
+teams_message_mentions_self(TeamsAccount *sa, JsonObject *properties)
+{
+	if (properties == NULL || !json_object_has_member(properties, "mentions"))
+		return FALSE;
+
+	const gchar *encoded = json_object_get_string_member(properties, "mentions");
+	if (encoded == NULL || *encoded == '\0')
+		return FALSE;
+
+	JsonParser *parser = json_parser_new();
+	gboolean mentioned = FALSE;
+	if (json_parser_load_from_data(parser, encoded, -1, NULL)) {
+		JsonNode *root = json_parser_get_root(parser);
+		if (root == NULL || !JSON_NODE_HOLDS_ARRAY(root)) {
+			g_object_unref(parser);
+			return FALSE;
+		}
+
+		JsonArray *mentions = json_node_get_array(root);
+		for (guint i = 0; i < json_array_get_length(mentions); i++) {
+			JsonNode *entry = json_array_get_element(mentions, i);
+			if (!JSON_NODE_HOLDS_OBJECT(entry))
+				continue;
+
+			JsonObject *mention = json_node_get_object(entry);
+			const gchar *type = json_object_get_string_member(mention, "mentionType");
+			const gchar *mri = json_object_get_string_member(mention, "mri");
+			if (purple_strequal(type, "everyone") || teams_is_user_self(sa, teams_strip_user_prefix(mri))) {
+				mentioned = TRUE;
+				break;
+			}
+		}
+	}
+	g_object_unref(parser);
+
+	return mentioned;
+}
+
+static gboolean
 teams_message_check_whisper(JsonObject *resource, JsonObject *properties)
 {
 	if (properties != NULL) {
@@ -518,6 +558,69 @@ teams_append_reactions(JsonObject *properties, gchar *html, GString *emotion_tex
 	return html;
 }
 
+/* For teams_format_reply_quotes(): who a reply quotes, when the message only has their MRI */
+typedef struct {
+	TeamsAccount *sa;
+	PurpleChatConversation *chatconv;
+	const gchar *sender;      // who wrote the message (orgid:...), and the name it came with:
+	const gchar *sender_name; // a reply often quotes its own author, maybe not known yet
+} TeamsQuoteNames;
+
+static gchar *
+teams_quote_name_for(const gchar *mri, gpointer user_data)
+{
+	TeamsQuoteNames *names = user_data;
+	TeamsAccount *sa = names->sa;
+	const gchar *who = teams_strip_user_prefix(mri);
+	PurpleBuddy *buddy;
+	const gchar *name;
+
+	if (who == NULL || *who == '\0') {
+		return NULL;
+	}
+	if (teams_is_user_self(sa, who) && sa->self_display_name && *sa->self_display_name) {
+		return g_strdup(sa->self_display_name);
+	}
+	if (names->sender_name && *names->sender_name && purple_strequal(who, names->sender)) {
+		return g_strdup(names->sender_name);
+	}
+	if (names->chatconv != NULL) {
+		PurpleChatUser *cb = purple_chat_conversation_find_user(names->chatconv, who);
+		name = cb ? purple_chat_user_get_alias(cb) : NULL;
+		if (name && *name && !purple_strequal(name, who)) {
+			return g_strdup(name);
+		}
+	}
+	buddy = purple_blist_find_buddy(sa->account, who);
+	name = buddy ? purple_buddy_get_alias(buddy) : NULL;
+	if (name && *name && !purple_strequal(name, who)) {
+		return g_strdup(name);
+	}
+	name = g_hash_table_lookup(sa->visitor_display_names, who);
+	return g_strdup(name);
+}
+
+/* Writes the reply quote at the start of a message as a line Pidgin can show (issue #79) */
+static gchar *
+teams_format_quotes(TeamsAccount *sa, PurpleChatConversation *chatconv, JsonObject *resource, const gchar *from, gchar *html)
+{
+	TeamsQuoteNames names = { sa, chatconv, from, NULL };
+	const gchar *sender_name = NULL;
+
+	if (json_object_has_member(resource, "imdisplayname")) {
+		sender_name = json_object_get_string_member(resource, "imdisplayname");
+	} else if (json_object_has_member(resource, "imDisplayName")) {
+		sender_name = json_object_get_string_member(resource, "imDisplayName");
+	}
+	if (sender_name && !g_str_has_prefix(sender_name, "orgid:")) {
+		names.sender_name = sender_name;
+	}
+	gchar *formatted = teams_format_reply_quotes(html, teams_quote_name_for, &names);
+
+	g_free(html);
+	return formatted;
+}
+
 static void
 process_message_resource(TeamsAccount *sa, JsonObject *resource)
 {
@@ -668,7 +771,6 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 		}
 
 		// other properties:
-		// * mentions
 		// * cards
 		// * importance
 		// * subject
@@ -785,6 +887,12 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 				return;
 			}
 
+			PurpleMessageFlags flags = teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND : PURPLE_MESSAGE_RECV;
+			if ((flags & PURPLE_MESSAGE_RECV) && teams_message_mentions_self(sa, properties))
+				flags |= PURPLE_MESSAGE_NICK;
+			if (is_whisper)
+				flags |= PURPLE_MESSAGE_WHISPER;
+
 			// Hard reset cbflags even if user changed settings while someone typing message.
 			cb = purple_chat_conversation_find_user(chatconv, from);
 			if (cb != NULL) {
@@ -834,7 +942,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 			} else if (purple_strequal(messagetype, "RichText/Media_Card")) {
 				gchar *card_html = teams_parse_media_card_content(content);
 				if (card_html != NULL) {
-					purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, (teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND : PURPLE_MESSAGE_RECV) | (is_whisper ? PURPLE_MESSAGE_WHISPER : 0), card_html, composetimestamp);
+					purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, flags, card_html, composetimestamp);
 					g_free(card_html);
 					g_free(convname);
 					g_strfreev(messagetype_parts);
@@ -869,7 +977,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 					html = purple_markup_escape_text(temp, -1);
 					g_free(temp);
 				} else {
-					html = teams_meify(content, skypeemoteoffset);
+					html = teams_format_quotes(sa, chatconv, resource, from, teams_meify(content, skypeemoteoffset));
 				}
 
 				if (skypeeditedid && *skypeeditedid) {
@@ -928,7 +1036,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 			if (html != NULL && *html) {
 				teams_find_incoming_img(sa, conv, composetimestamp, from, &html);
 				
-				purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, (teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND : PURPLE_MESSAGE_RECV) | (is_whisper ? PURPLE_MESSAGE_WHISPER : 0), html, composetimestamp);
+				purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, flags, html, composetimestamp);
 				
 				g_free(html);
 			}
@@ -1224,7 +1332,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 						html = purple_markup_escape_text(temp, -1);
 						g_free(temp);
 					} else {
-						html = teams_meify(content, skypeemoteoffset);
+						html = teams_format_quotes(sa, NULL, resource, from, teams_meify(content, skypeemoteoffset));
 					}
 				}
 
