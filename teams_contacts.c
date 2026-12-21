@@ -1621,8 +1621,8 @@ create_search_results(JsonNode *node, gint *olength)
 		) \
 )		
 		add_skypecontact_row("mri");
-		add_skypecontact_row("email");
 		add_skypecontact_row("displayName");
+		add_skypecontact_row("email");
 		add_skypecontact_row("givenName");
 		add_skypecontact_row("surname");
 		
@@ -3352,10 +3352,9 @@ teams_check_authrequests(TeamsAccount *sa)
 }
 
 
-void
-teams_add_buddy_with_invite(PurpleConnection *pc, PurpleBuddy *buddy, PurpleGroup *group, const char *message)
+static void
+teams_add_contact(TeamsAccount *sa, PurpleBuddy *buddy, const char *message)
 {
-	TeamsAccount *sa = purple_connection_get_protocol_data(pc);
 	gchar *postdata;
 	const gchar *url = "/contacts/v2/users/SELF/contacts";
 	JsonObject *obj;
@@ -3383,6 +3382,96 @@ teams_add_buddy_with_invite(PurpleConnection *pc, PurpleBuddy *buddy, PurpleGrou
 	teams_subscribe_to_single_contact_status(sa, buddy_name);
 	g_free(buddy_name);
 	teams_get_icon_now(buddy);
+}
+
+#ifndef ENABLE_TEAMS_PERSONAL
+typedef struct {
+	gchar *email;
+	gchar *message;
+} TeamsAddByEmail;
+
+/* The person an address belongs to came back: the buddy named after the address gives way to
+ * one named after the person (orgid:...), which is then added as any other. An address that is
+ * nobody's in the directory stays as it was added (the old way, as an MSN-style contact). */
+static void
+teams_got_profile_for_email(TeamsAccount *sa, JsonNode *node, gpointer user_data)
+{
+	TeamsAddByEmail *add = user_data;
+	PurpleAccount *account = sa->account;
+	PurpleBuddy *buddy = purple_blist_find_buddy(account, add->email);
+	JsonObject *response = (node && JSON_NODE_HOLDS_OBJECT(node)) ? json_node_get_object(node) : NULL;
+	JsonArray *profiles = (response && json_object_has_member(response, "value")) ? json_object_get_array_member(response, "value") : NULL;
+	const gchar *mri = NULL, *display_name = NULL;
+	guint i, len = profiles ? json_array_get_length(profiles) : 0;
+
+	for (i = 0; i < len && mri == NULL; i++) {
+		JsonObject *profile = json_array_get_object_element(profiles, i);
+		const gchar *this_mri = profile && json_object_has_member(profile, "mri") ? json_object_get_string_member(profile, "mri") : NULL;
+		if (this_mri && *this_mri) {
+			mri = this_mri;
+			display_name = json_object_has_member(profile, "displayName") ? json_object_get_string_member(profile, "displayName") : NULL;
+		}
+	}
+
+	if (buddy == NULL) {
+		// removed from the buddy list meanwhile
+	} else if (mri == NULL) {
+		purple_debug_info("teams", "No Teams user has the address %s; adding it as it is\n", add->email);
+		teams_add_contact(sa, buddy, add->message);
+	} else {
+		const gchar *who = teams_strip_user_prefix(mri);
+		PurpleGroup *group = purple_buddy_get_group(buddy);
+		PurpleBuddy *person = purple_blist_find_buddy(account, who);
+
+		purple_debug_info("teams", "The address %s is %s\n", add->email, who);
+		if (person == NULL) {
+			person = purple_buddy_new(account, who, display_name);
+			purple_blist_add_buddy(person, NULL, group, NULL);
+			purple_blist_remove_buddy(buddy);
+			if (display_name && *display_name) {
+				purple_serv_got_alias(sa->pc, who, display_name);
+			}
+			teams_add_contact(sa, person, add->message);
+		} else {
+			// already on the list under their own id
+			purple_blist_remove_buddy(buddy);
+		}
+	}
+
+	g_free(add->email);
+	g_free(add->message);
+	g_free(add);
+}
+#endif
+
+void
+teams_add_buddy_with_invite(PurpleConnection *pc, PurpleBuddy *buddy, PurpleGroup *group, const char *message)
+{
+	TeamsAccount *sa = purple_connection_get_protocol_data(pc);
+
+#ifndef ENABLE_TEAMS_PERSONAL
+	const gchar *name = purple_buddy_get_name(buddy);
+
+	/* Added by e-mail address (the only way to add someone new in BitlBee, issue #47): ask the
+	 * directory whose address it is, as Teams does, and add that person instead. */
+	if (TEAMS_BUDDY_IS_MSN(name) && strchr(name, ':') == NULL) {
+		const gchar *url = TEAMS_PROFILES_PREFIX "users/fetchShortProfile?isMailAddress=true&canBeSmtpAddress=true&enableGuest=true&includeIBBarredUsers=true&skypeTeamsInfo=true";
+		TeamsAddByEmail *add = g_new0(TeamsAddByEmail, 1);
+		JsonArray *addresses = json_array_new();
+		gchar *postdata;
+
+		add->email = g_strdup(name);
+		add->message = g_strdup(message);
+		json_array_add_string_element(addresses, name);
+		postdata = teams_jsonarr_to_string(addresses);
+		teams_post_or_get(sa, TEAMS_METHOD_POST | TEAMS_METHOD_SSL, TEAMS_BASE_ORIGIN_HOST, url, postdata, teams_got_profile_for_email, add, TRUE);
+		g_free(postdata);
+		json_array_unref(addresses);
+		return;
+	}
+#endif
+
+	teams_add_contact(sa, buddy, message);
 }
 
 void 
