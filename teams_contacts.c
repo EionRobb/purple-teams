@@ -65,7 +65,7 @@ static void purple_conversation_write_img_message(
 }
 
 // Check that the conversation hasn't been closed
-static gboolean
+static gboolean G_GNUC_UNUSED
 purple_conversation_is_valid(PurpleConversation *conv)
 {
 	GList *convs = purple_conversations_get_all();
@@ -344,11 +344,42 @@ teams_flush_icon_queue_for_account(PurpleAccount *account)
 }
 
 typedef struct SkypeImgMsgContext_ {
-	PurpleConversation *conv;
+	/* The conversation is looked up again by name when the image arrives.
+	 * A pointer kept over the download can be freed meanwhile, and a new
+	 * conversation can get the same address back. */
+	PurpleAccount *account;
+	gchar *conv_name;
+	gboolean conv_is_chat;
 	time_t composetimestamp;
 	gchar* from;
 	gchar *fallback_url;
 } SkypeImgMsgContext;
+
+static SkypeImgMsgContext *
+teams_img_msg_context_new(PurpleConversation *conv, time_t ts, const gchar *from, const gchar *fallback_url)
+{
+	SkypeImgMsgContext *ctx = g_new0(SkypeImgMsgContext, 1);
+	/* conv is NULL for the echo of an image we sent: nothing is written then */
+	if (conv != NULL) {
+		ctx->account = purple_conversation_get_account(conv);
+		ctx->conv_name = g_strdup(purple_conversation_get_name(conv));
+		ctx->conv_is_chat = PURPLE_IS_CHAT_CONVERSATION(conv);
+	}
+	ctx->composetimestamp = ts;
+	ctx->from = g_strdup(from);
+	ctx->fallback_url = g_strdup(fallback_url);
+	return ctx;
+}
+
+static PurpleConversation *
+teams_img_msg_context_find_conv(SkypeImgMsgContext *ctx)
+{
+	if (ctx->conv_name == NULL)
+		return NULL;
+	if (ctx->conv_is_chat)
+		return PURPLE_CONVERSATION(purple_conversations_find_chat_with_account(ctx->conv_name, ctx->account));
+	return PURPLE_CONVERSATION(purple_conversations_find_im_with_account(ctx->conv_name, ctx->account));
+}
 
 /* Limit authenticated images to 20 MiB. */
 #define TEAMS_PROTECTED_IMAGE_MAX_SIZE (20 * 1024 * 1024)
@@ -374,23 +405,24 @@ teams_got_imagemessage(PurpleHttpConnection *http_conn, PurpleHttpResponse *resp
 	PurpleMessageFlags flags = PURPLE_MESSAGE_NO_LOG | PURPLE_MESSAGE_IMAGES;
 	
 	SkypeImgMsgContext *ctx = user_data;
-	PurpleConversation *conv = ctx->conv;
-	PurpleConnection *pc = purple_conversation_get_connection(conv);
-	TeamsAccount *sa = purple_connection_get_protocol_data(pc);
+	PurpleConversation *conv = teams_img_msg_context_find_conv(ctx);
+	PurpleConnection *pc;
+	TeamsAccount *sa;
 	
 	time_t ts = ctx->composetimestamp;
 	gchar* ctx_from = ctx->from;
 	gchar *fallback_url = ctx->fallback_url;
-	ctx->from = NULL;
-	ctx->fallback_url = NULL;
+	g_free(ctx->conv_name);
 	g_free(ctx);
 	
 	// Conversation could have been closed before we retrieved the image
-	if (!purple_conversation_is_valid(conv)) {
+	if (conv == NULL) {
 		g_free(fallback_url);
 		g_free(ctx_from);
 		return;
 	}
+	pc = purple_conversation_get_connection(conv);
+	sa = pc ? purple_connection_get_protocol_data(pc) : NULL;
 	
 	url_text = purple_http_response_get_data(response, &len);
 	
@@ -479,14 +511,183 @@ teams_download_protected_image(TeamsAccount *sa, const gchar *uri, PurpleConvers
     purple_http_request_header_set_printf(request, "Cookie", "skypetoken_asm=%s", sa->skype_token);
     purple_http_request_header_set(request, "Accept", "image/*");
 
-    ctx = g_new(SkypeImgMsgContext, 1);
-    ctx->composetimestamp = ts;
-    ctx->conv = conv;
-    ctx->from = g_strdup(from);
-    ctx->fallback_url = g_strdup(uri);
+    ctx = teams_img_msg_context_new(conv, ts, from, uri);
     purple_http_request(sa->pc, request, teams_got_imagemessage, ctx);
     purple_http_request_unref(request);
     return TRUE;
+}
+
+/* Images downloaded ahead of the history they belong to, so the history can
+ * show each one inside its own message (teams_prefetch_images()). */
+#define TEAMS_IMAGE_CACHE_MAX 300
+#define TEAMS_PREFETCH_TIMEOUT_SECONDS 20
+
+static GHashTable *teams_image_cache = NULL; /* uri -> image store id */
+
+gint
+teams_image_cache_lookup(const gchar *uri)
+{
+	if (teams_image_cache == NULL || uri == NULL) {
+		return 0;
+	}
+	return GPOINTER_TO_INT(g_hash_table_lookup(teams_image_cache, uri));
+}
+
+static void
+teams_image_cache_store(const gchar *uri, const gchar *data, gsize len)
+{
+	PurpleImage *image;
+	gint id;
+
+	if (teams_image_cache == NULL) {
+		teams_image_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	}
+	if (g_hash_table_contains(teams_image_cache, uri)) {
+		return;
+	}
+	/* The ids stay valid in the image store, only the lookup is forgotten */
+	if (g_hash_table_size(teams_image_cache) >= TEAMS_IMAGE_CACHE_MAX) {
+		g_hash_table_remove_all(teams_image_cache);
+	}
+
+	image = purple_image_new_from_data(g_memdup2(data, len), len);
+	id = purple_image_store_add(image);
+	if (id > 0) {
+		g_hash_table_insert(teams_image_cache, g_strdup(uri), GINT_TO_POINTER(id));
+	}
+}
+
+typedef struct {
+	TeamsAccount *sa;
+	guint pending;
+	guint timeout;
+	gboolean finished;
+	TeamsPrefetchDone done;
+	gpointer data;
+} TeamsPrefetch;
+
+typedef struct {
+	TeamsPrefetch *prefetch;
+	gchar *uri;
+	gboolean is_protected;
+} TeamsPrefetchItem;
+
+static void
+teams_prefetch_finish(TeamsPrefetch *prefetch)
+{
+	if (prefetch->finished) {
+		return;
+	}
+	prefetch->finished = TRUE;
+	if (prefetch->timeout) {
+		g_source_remove(prefetch->timeout);
+		prefetch->timeout = 0;
+	}
+	/* The account may have gone away while the images were downloading */
+	prefetch->done(teams_account_is_live(prefetch->sa) ? prefetch->sa : NULL, prefetch->data);
+}
+
+static gboolean
+teams_prefetch_timeout_cb(gpointer user_data)
+{
+	TeamsPrefetch *prefetch = user_data;
+
+	prefetch->timeout = 0;
+	/* Show the history anyway: an image still downloading is added when it
+	 * arrives, as before */
+	teams_prefetch_finish(prefetch);
+	if (prefetch->pending == 0) {
+		g_free(prefetch);
+	}
+	return G_SOURCE_REMOVE;
+}
+
+static void
+teams_prefetch_got_image(PurpleHttpConnection *http_conn, PurpleHttpResponse *response, gpointer user_data)
+{
+	TeamsPrefetchItem *item = user_data;
+	TeamsPrefetch *prefetch = item->prefetch;
+	const gchar *data;
+	gsize len = 0;
+
+	data = purple_http_response_get_data(response, &len);
+	if (data != NULL && len > 0 && purple_http_response_is_successful(response) &&
+	    teams_is_supported_image(data, len) &&
+	    (!item->is_protected || len < TEAMS_PROTECTED_IMAGE_MAX_SIZE)) {
+		teams_image_cache_store(item->uri, data, len);
+	}
+
+	g_free(item->uri);
+	g_free(item);
+
+	prefetch->pending--;
+	if (prefetch->pending == 0) {
+		teams_prefetch_finish(prefetch);
+		g_free(prefetch);
+	}
+}
+
+/* Downloads the images at uris, the same way teams_download_uri_to_conv()
+ * and teams_download_protected_image() do, into teams_image_cache. Calls done
+ * once all of them have arrived or failed, or after
+ * TEAMS_PREFETCH_TIMEOUT_SECONDS; with a NULL account if the account was
+ * closed meanwhile. */
+void
+teams_prefetch_images(TeamsAccount *sa, GSList *uris, TeamsPrefetchDone done, gpointer data)
+{
+	static GRegex *token_uri_regex = NULL;
+	TeamsPrefetch *prefetch = g_new0(TeamsPrefetch, 1);
+	GSList *l;
+
+	prefetch->sa = sa;
+	prefetch->done = done;
+	prefetch->data = data;
+
+	if (token_uri_regex == NULL) {
+		/* The hosts teams_download_uri_to_conv() sends the token to */
+		token_uri_regex = g_regex_new("^https://[^/]*\\.asm\\.skype\\.com/|^https://[^\\.]*\\.asyncgw\\.teams\\.microsoft\\.com/", G_REGEX_OPTIMIZE, 0, NULL);
+	}
+
+	for (l = uris; l != NULL; l = l->next) {
+		const gchar *uri = l->data;
+		gboolean is_protected;
+		PurpleHttpRequest *request;
+		TeamsPrefetchItem *item;
+
+		if (uri == NULL || teams_image_cache_lookup(uri) > 0) {
+			continue;
+		}
+		is_protected = teams_uri_is_protected_image(uri);
+		if (is_protected && (sa->skype_token == NULL || *sa->skype_token == '\0')) {
+			continue;
+		}
+
+		request = purple_http_request_new(uri);
+		purple_http_request_set_keepalive_pool(request, sa->keepalive_pool);
+		if (is_protected) {
+			purple_http_request_set_max_len(request, TEAMS_PROTECTED_IMAGE_MAX_SIZE);
+			purple_http_request_set_max_redirects(request, 0);
+		}
+		if (is_protected || (token_uri_regex != NULL && g_regex_match(token_uri_regex, uri, 0, NULL))) {
+			purple_http_request_header_set_printf(request, "Cookie", "skypetoken_asm=%s", sa->skype_token);
+		}
+		purple_http_request_header_set(request, "Accept", "image/*");
+
+		item = g_new0(TeamsPrefetchItem, 1);
+		item->prefetch = prefetch;
+		item->uri = g_strdup(uri);
+		item->is_protected = is_protected;
+		prefetch->pending++;
+		purple_http_request(sa->pc, request, teams_prefetch_got_image, item);
+		purple_http_request_unref(request);
+	}
+
+	if (prefetch->pending == 0) {
+		teams_prefetch_finish(prefetch);
+		g_free(prefetch);
+		return;
+	}
+	prefetch->timeout = g_timeout_add_seconds(TEAMS_PREFETCH_TIMEOUT_SECONDS, teams_prefetch_timeout_cb, prefetch);
 }
 
 gboolean
@@ -495,6 +696,16 @@ teams_download_uri_to_conv(TeamsAccount *sa, const gchar *uri, PurpleConversatio
 	gchar *url, *text;
 	PurpleHttpRequest *request;
 	PurpleMessageFlags flags = 0;
+	
+	/* Downloaded with its history: write it now, in order */
+	if (conv != NULL && teams_image_cache_lookup(uri) > 0) {
+		text = g_strdup_printf("<img id=\"%d\">", teams_image_cache_lookup(uri));
+		flags = PURPLE_MESSAGE_NO_LOG | PURPLE_MESSAGE_IMAGES |
+			(teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND : PURPLE_MESSAGE_RECV);
+		purple_conversation_write_img_message(conv, from, text, flags, ts);
+		g_free(text);
+		return TRUE;
+	}
 	
 	text = purple_strreplace(uri, "/imgt1", "/imgpsh_fullsize");
 	url = purple_strreplace(text, "/imgo", "/imgpsh_fullsize");
@@ -533,11 +744,7 @@ teams_download_uri_to_conv(TeamsAccount *sa, const gchar *uri, PurpleConversatio
 	}
 	
 	purple_http_request_header_set(request, "Accept", "image/*");
-	SkypeImgMsgContext *ctx = g_new(SkypeImgMsgContext, 1);
-	ctx->composetimestamp = ts;
-	ctx->conv = conv;
-	ctx->from = g_strdup(from);
-	ctx->fallback_url = NULL;
+	SkypeImgMsgContext *ctx = teams_img_msg_context_new(conv, ts, from, NULL);
 	purple_http_request(sa->pc, request, teams_got_imagemessage, ctx);
 	purple_http_request_unref(request);
 	
@@ -571,11 +778,7 @@ teams_download_moji_to_conv(TeamsAccount *sa, const gchar *text, const gchar *ur
 	purple_http_request_set_keepalive_pool(request, sa->keepalive_pool);
 	purple_http_request_header_set_printf(request, "Cookie", "vdms-skype-token=%s", sa->vdms_token);
 	purple_http_request_header_set(request, "Accept", "image/*");
-	SkypeImgMsgContext *ctx = g_new(SkypeImgMsgContext, 1);
-	ctx->composetimestamp = ts;
-	ctx->conv = conv;
-	ctx->from = g_strdup(from);
-	ctx->fallback_url = NULL;
+	SkypeImgMsgContext *ctx = teams_img_msg_context_new(conv, ts, from, NULL);
 	purple_http_request(sa->pc, request, teams_got_imagemessage, ctx);
 	purple_http_request_unref(request);
 	
@@ -1467,8 +1670,8 @@ create_search_results(JsonNode *node, gint *olength)
 		) \
 )		
 		add_skypecontact_row("mri");
-		add_skypecontact_row("email");
 		add_skypecontact_row("displayName");
+		add_skypecontact_row("email");
 		add_skypecontact_row("givenName");
 		add_skypecontact_row("surname");
 		
@@ -3198,10 +3401,9 @@ teams_check_authrequests(TeamsAccount *sa)
 }
 
 
-void
-teams_add_buddy_with_invite(PurpleConnection *pc, PurpleBuddy *buddy, PurpleGroup *group, const char *message)
+static void
+teams_add_contact(TeamsAccount *sa, PurpleBuddy *buddy, const char *message)
 {
-	TeamsAccount *sa = purple_connection_get_protocol_data(pc);
 	gchar *postdata;
 	const gchar *url = "/contacts/v2/users/SELF/contacts";
 	JsonObject *obj;
@@ -3229,6 +3431,96 @@ teams_add_buddy_with_invite(PurpleConnection *pc, PurpleBuddy *buddy, PurpleGrou
 	teams_subscribe_to_single_contact_status(sa, buddy_name);
 	g_free(buddy_name);
 	teams_get_icon_now(buddy);
+}
+
+#ifndef ENABLE_TEAMS_PERSONAL
+typedef struct {
+	gchar *email;
+	gchar *message;
+} TeamsAddByEmail;
+
+/* The person an address belongs to came back: the buddy named after the address gives way to
+ * one named after the person (orgid:...), which is then added as any other. An address that is
+ * nobody's in the directory stays as it was added (the old way, as an MSN-style contact). */
+static void
+teams_got_profile_for_email(TeamsAccount *sa, JsonNode *node, gpointer user_data)
+{
+	TeamsAddByEmail *add = user_data;
+	PurpleAccount *account = sa->account;
+	PurpleBuddy *buddy = purple_blist_find_buddy(account, add->email);
+	JsonObject *response = (node && JSON_NODE_HOLDS_OBJECT(node)) ? json_node_get_object(node) : NULL;
+	JsonArray *profiles = (response && json_object_has_member(response, "value")) ? json_object_get_array_member(response, "value") : NULL;
+	const gchar *mri = NULL, *display_name = NULL;
+	guint i, len = profiles ? json_array_get_length(profiles) : 0;
+
+	for (i = 0; i < len && mri == NULL; i++) {
+		JsonObject *profile = json_array_get_object_element(profiles, i);
+		const gchar *this_mri = profile && json_object_has_member(profile, "mri") ? json_object_get_string_member(profile, "mri") : NULL;
+		if (this_mri && *this_mri) {
+			mri = this_mri;
+			display_name = json_object_has_member(profile, "displayName") ? json_object_get_string_member(profile, "displayName") : NULL;
+		}
+	}
+
+	if (buddy == NULL) {
+		// removed from the buddy list meanwhile
+	} else if (mri == NULL) {
+		purple_debug_info("teams", "No Teams user has the address %s; adding it as it is\n", add->email);
+		teams_add_contact(sa, buddy, add->message);
+	} else {
+		const gchar *who = teams_strip_user_prefix(mri);
+		PurpleGroup *group = purple_buddy_get_group(buddy);
+		PurpleBuddy *person = purple_blist_find_buddy(account, who);
+
+		purple_debug_info("teams", "The address %s is %s\n", add->email, who);
+		if (person == NULL) {
+			person = purple_buddy_new(account, who, display_name);
+			purple_blist_add_buddy(person, NULL, group, NULL);
+			purple_blist_remove_buddy(buddy);
+			if (display_name && *display_name) {
+				purple_serv_got_alias(sa->pc, who, display_name);
+			}
+			teams_add_contact(sa, person, add->message);
+		} else {
+			// already on the list under their own id
+			purple_blist_remove_buddy(buddy);
+		}
+	}
+
+	g_free(add->email);
+	g_free(add->message);
+	g_free(add);
+}
+#endif
+
+void
+teams_add_buddy_with_invite(PurpleConnection *pc, PurpleBuddy *buddy, PurpleGroup *group, const char *message)
+{
+	TeamsAccount *sa = purple_connection_get_protocol_data(pc);
+
+#ifndef ENABLE_TEAMS_PERSONAL
+	const gchar *name = purple_buddy_get_name(buddy);
+
+	/* Added by e-mail address (the only way to add someone new in BitlBee, issue #47): ask the
+	 * directory whose address it is, as Teams does, and add that person instead. */
+	if (TEAMS_BUDDY_IS_MSN(name) && strchr(name, ':') == NULL) {
+		const gchar *url = TEAMS_PROFILES_PREFIX "users/fetchShortProfile?isMailAddress=true&canBeSmtpAddress=true&enableGuest=true&includeIBBarredUsers=true&skypeTeamsInfo=true";
+		TeamsAddByEmail *add = g_new0(TeamsAddByEmail, 1);
+		JsonArray *addresses = json_array_new();
+		gchar *postdata;
+
+		add->email = g_strdup(name);
+		add->message = g_strdup(message);
+		json_array_add_string_element(addresses, name);
+		postdata = teams_jsonarr_to_string(addresses);
+		teams_post_or_get(sa, TEAMS_METHOD_POST | TEAMS_METHOD_SSL, TEAMS_BASE_ORIGIN_HOST, url, postdata, teams_got_profile_for_email, add, TRUE);
+		g_free(postdata);
+		json_array_unref(addresses);
+		return;
+	}
+#endif
+
+	teams_add_contact(sa, buddy, message);
 }
 
 void 
