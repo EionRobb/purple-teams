@@ -24,6 +24,9 @@
 void teams_get_icon(PurpleBuddy *buddy);
 void teams_flush_icon_queue_for_account(PurpleAccount *account);
 gboolean teams_uri_is_protected_image(const gchar *uri);
+typedef void (*TeamsPrefetchDone)(TeamsAccount *sa, gpointer data);
+void teams_prefetch_images(TeamsAccount *sa, GSList *uris, TeamsPrefetchDone done, gpointer data);
+gint teams_image_cache_lookup(const gchar *uri);
 gboolean teams_download_uri_to_conv(TeamsAccount *sa, const gchar *uri, PurpleConversation *conv, time_t ts, const gchar* from);
 void teams_download_video_message(TeamsAccount *sa, const gchar *sid, PurpleConversation *conv);
 void teams_download_moji_to_conv(TeamsAccount *sa, const gchar *text, const gchar *url_thumbnail, PurpleConversation *conv, time_t ts, const gchar* from);
@@ -58,6 +61,10 @@ void teams_get_friend_profiles(TeamsAccount *sa, GSList *contacts);
 void teams_get_friend_profile(TeamsAccount *sa, const gchar *who);
 
 gboolean teams_get_friend_list(TeamsAccount *sa);
+void teams_get_mt_beta_contacts(TeamsAccount *sa);
+#ifdef ENABLE_TEAMS_PERSONAL
+void teams_get_skype_contacts(TeamsAccount *sa);
+#endif
 gboolean teams_check_calendar(TeamsAccount *sa);
 void teams_get_info(PurpleConnection *pc, const gchar *username);
 void teams_get_self_details(TeamsAccount *sa);

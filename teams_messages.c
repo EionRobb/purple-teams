@@ -25,7 +25,31 @@
 #include "teams_contacts.h"
 #include "teams_trouter.h"
 #include "teams_cards.h"
+#include "teams_quote.h"
 #include "util.h"
+
+/* The emoji for the reactions the Teams clients offer by default. Any other
+ * key is shown as ":key:", as before. */
+static gchar *
+teams_reaction_emoji(const gchar *key)
+{
+	static const struct { const gchar *key, *emoji; } known[] = {
+		{"like", "\xF0\x9F\x91\x8D"},
+		{"heart", "\xE2\x9D\xA4\xEF\xB8\x8F"},
+		{"laugh", "\xF0\x9F\x98\x86"},
+		{"surprised", "\xF0\x9F\x98\xAE"},
+		{"sad", "\xF0\x9F\x98\xA2"},
+		{"angry", "\xF0\x9F\x98\xA0"},
+	};
+	guint i;
+
+	for (i = 0; key != NULL && i < G_N_ELEMENTS(known); i++) {
+		if (g_str_equal(key, known[i].key)) {
+			return g_strdup(known[i].emoji);
+		}
+	}
+	return g_strdup_printf(":%s:", key ? key : "");
+}
 
 static GString* make_last_timestamp_setting(const gchar *convname) {
 	GString *rv = g_string_new(NULL);
@@ -122,7 +146,8 @@ teams_find_protected_image_links(TeamsAccount *sa, PurpleConversation *conv, tim
                 continue;
             }
             after = closing + 4;
-            if (!teams_download_uri_to_conv(sa, href, conv, msg_time, msg_who)) {
+            gint cached_id = teams_image_cache_lookup(href);
+            if (cached_id == 0 && !teams_download_uri_to_conv(sa, href, conv, msg_time, msg_who)) {
                 scan = after;
                 g_datalist_clear(&attributes);
                 continue;
@@ -132,6 +157,8 @@ teams_find_protected_image_links(TeamsAccount *sa, PurpleConversation *conv, tim
                 newmsg = g_string_new(NULL);
             if (copy < start)
                 g_string_append_len(newmsg, copy, start - copy);
+            if (cached_id > 0)
+                g_string_append_printf(newmsg, "<img id=\"%d\">", cached_id);
 
             copy = after;
             scan = after;
@@ -174,8 +201,13 @@ teams_find_incoming_img(TeamsAccount *sa, PurpleConversation *conv, time_t msg_t
 			g_string_append_len(newmsg, tmp, start - tmp);
 		
 		itemtype = g_datalist_get_data(&attributes, "itemtype");
-		if (purple_strequal(itemtype, "http://schema.skype.com/AMSImage")) {
-			srcstr = g_datalist_get_data(&attributes, "src");
+		srcstr = g_datalist_get_data(&attributes, "src");
+		if (srcstr != NULL && !purple_strequal(itemtype, "http://schema.skype.com/Emoji") &&
+		    teams_image_cache_lookup(srcstr) > 0) {
+			/* Downloaded with its history: show it in place */
+			g_string_append_printf(newmsg, "<img id=\"%d\">", teams_image_cache_lookup(srcstr));
+			
+		} else if (purple_strequal(itemtype, "http://schema.skype.com/AMSImage")) {
 			if (srcstr != NULL) {
 				teams_download_uri_to_conv(sa, srcstr, conv, msg_time, msg_who);
 			}
@@ -235,9 +267,9 @@ teams_process_files_in_properties(JsonObject *properties, gchar **html)
 			
 			//Potentially use the preview image in  file.filePreview.previewUrl
 		}
-		
-		json_array_unref(files);
-		
+
+		if (files) json_array_unref(files); /* NULL when "files" is missing */
+
 		gchar *temp = g_strconcat(*html ? *html : "", files_string->str, NULL);
 		g_free(*html);
 		*html = temp;
@@ -306,6 +338,45 @@ teams_clean_chat_name(TeamsAccount *sa, gchar *chatname)
 	}
 	
 	return chatname;
+}
+
+static gboolean
+teams_message_mentions_self(TeamsAccount *sa, JsonObject *properties)
+{
+	if (properties == NULL || !json_object_has_member(properties, "mentions"))
+		return FALSE;
+
+	const gchar *encoded = json_object_get_string_member(properties, "mentions");
+	if (encoded == NULL || *encoded == '\0')
+		return FALSE;
+
+	JsonParser *parser = json_parser_new();
+	gboolean mentioned = FALSE;
+	if (json_parser_load_from_data(parser, encoded, -1, NULL)) {
+		JsonNode *root = json_parser_get_root(parser);
+		if (root == NULL || !JSON_NODE_HOLDS_ARRAY(root)) {
+			g_object_unref(parser);
+			return FALSE;
+		}
+
+		JsonArray *mentions = json_node_get_array(root);
+		for (guint i = 0; i < json_array_get_length(mentions); i++) {
+			JsonNode *entry = json_array_get_element(mentions, i);
+			if (!JSON_NODE_HOLDS_OBJECT(entry))
+				continue;
+
+			JsonObject *mention = json_node_get_object(entry);
+			const gchar *type = json_object_get_string_member(mention, "mentionType");
+			const gchar *mri = json_object_get_string_member(mention, "mri");
+			if (purple_strequal(type, "everyone") || teams_is_user_self(sa, teams_strip_user_prefix(mri))) {
+				mentioned = TRUE;
+				break;
+			}
+		}
+	}
+	g_object_unref(parser);
+
+	return mentioned;
 }
 
 static gboolean
@@ -463,6 +534,93 @@ teams_parse_media_call_recording_content(const gchar *content)
 	return html;
 }
 
+/* TRUE while a live MessageUpdate is processed. A reaction comes in as one, and
+ * then only the reaction is news. The same "emotions" property is also on
+ * messages read from the history or the conversation poll, where the message
+ * itself has to be shown. */
+static gboolean teams_processing_message_update = FALSE;
+
+/* Keeps a message's text, files and cards, and lists its reactions below it */
+static gchar *
+teams_append_reactions(JsonObject *properties, gchar *html, GString *emotion_text)
+{
+	html = teams_process_files_in_properties(properties, &html);
+	html = teams_process_cards_in_properties(properties, &html);
+	if (emotion_text->len > 0) {
+		gchar *reactions, *temp;
+		g_strchomp(emotion_text->str);
+		reactions = purple_strreplace(emotion_text->str, "\n", "<br>");
+		temp = g_strconcat(html, "<br><i>", reactions, "</i>", NULL);
+		g_free(reactions);
+		g_free(html);
+		html = temp;
+	}
+	return html;
+}
+
+/* For teams_format_reply_quotes(): who a reply quotes, when the message only has their MRI */
+typedef struct {
+	TeamsAccount *sa;
+	PurpleChatConversation *chatconv;
+	const gchar *sender;      // who wrote the message (orgid:...), and the name it came with:
+	const gchar *sender_name; // a reply often quotes its own author, maybe not known yet
+} TeamsQuoteNames;
+
+static gchar *
+teams_quote_name_for(const gchar *mri, gpointer user_data)
+{
+	TeamsQuoteNames *names = user_data;
+	TeamsAccount *sa = names->sa;
+	const gchar *who = teams_strip_user_prefix(mri);
+	PurpleBuddy *buddy;
+	const gchar *name;
+
+	if (who == NULL || *who == '\0') {
+		return NULL;
+	}
+	if (teams_is_user_self(sa, who) && sa->self_display_name && *sa->self_display_name) {
+		return g_strdup(sa->self_display_name);
+	}
+	if (names->sender_name && *names->sender_name && purple_strequal(who, names->sender)) {
+		return g_strdup(names->sender_name);
+	}
+	if (names->chatconv != NULL) {
+		PurpleChatUser *cb = purple_chat_conversation_find_user(names->chatconv, who);
+		name = cb ? purple_chat_user_get_alias(cb) : NULL;
+		if (name && *name && !purple_strequal(name, who)) {
+			return g_strdup(name);
+		}
+	}
+	buddy = purple_blist_find_buddy(sa->account, who);
+	name = buddy ? purple_buddy_get_alias(buddy) : NULL;
+	if (name && *name && !purple_strequal(name, who)) {
+		return g_strdup(name);
+	}
+	name = g_hash_table_lookup(sa->visitor_display_names, who);
+	return g_strdup(name);
+}
+
+/* Writes the reply quote at the start of a message as a line Pidgin can show (issue #79) */
+static gchar *
+teams_format_quotes(TeamsAccount *sa, PurpleChatConversation *chatconv, JsonObject *resource, const gchar *from, gchar *html)
+{
+	TeamsQuoteNames names = { sa, chatconv, from, NULL };
+	const gchar *sender_name = NULL;
+
+	if (json_object_has_member(resource, "imdisplayname")) {
+		sender_name = json_object_get_string_member(resource, "imdisplayname");
+	} else if (json_object_has_member(resource, "imDisplayName")) {
+		sender_name = json_object_get_string_member(resource, "imDisplayName");
+	}
+	if (sender_name && !g_str_has_prefix(sender_name, "orgid:")) {
+		names.sender_name = sender_name;
+	}
+	gchar *formatted = teams_format_reply_quotes(html, teams_quote_name_for, &names);
+
+	g_free(html);
+	return formatted;
+}
+
 static void
 process_message_resource(TeamsAccount *sa, JsonObject *resource)
 {
@@ -493,21 +651,95 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 	if (json_object_has_member(resource, "clientmessageid"))
 		clientmessageid = json_object_get_string_member(resource, "clientmessageid");
 	
+	/* The edit marker: properties.edittime, or else skypeeditedid. The dedup key below and
+	 * the edit handling further down both use it. */
+	if (json_object_has_member(resource, "skypeeditedid")) {
+		skypeeditedid = json_object_get_string_member(resource, "skypeeditedid");
+	}
+	if (json_object_has_member(resource, "properties")) {
+		properties = json_object_get_object_member(resource, "properties");
+		if (properties != NULL && json_object_has_member(properties, "edittime")) {
+			skypeeditedid = json_object_get_string_member(properties, "edittime");
+		}
+	}
+
+	/* Personal/TFL: dedup so the periodic message poll (and offline-history
+	 * catch-up) never re-delivers a message the user has already seen. Consumer
+	 * (Teams-for-Life) messages carry no usable top-level "id" — they are keyed by a
+	 * numeric "sequenceId" — so we build the dedup key from sequenceId (falling back
+	 * to "id"). The key includes an edit marker (skypeeditedid / properties.edittime)
+	 * so genuine edits still get through as fresh updates. */
+	{
+		gchar *dedup_id = NULL;
+		if (json_object_has_member(resource, "sequenceId")) {
+			gint64 seq = json_object_get_int_member(resource, "sequenceId");
+			if (seq != 0)
+				dedup_id = g_strdup_printf("%" G_GINT64_FORMAT, seq);
+		}
+		if (dedup_id == NULL && json_object_has_member(resource, "id")) {
+			const gchar *sid = json_object_get_string_member(resource, "id");
+			if (sid && *sid)
+				dedup_id = g_strdup(sid);
+		}
+		if (dedup_id != NULL) {
+			/* sequenceId counts within one conversation, so the key names it. A delete or a
+			 * reaction (a MessageUpdate of the same message, often with no new edittime)
+			 * changes the key too, so it is not dropped as a repeat. A reaction names who
+			 * reacted: a count alone would make the far side's like, after ours was added and
+			 * taken back, look like the repeat of ours. The message's version, new with each
+			 * update, goes in as well: without it, reactions that went back to an earlier state
+			 * (a heart added, then taken off again) gave that state's key and were dropped. A
+			 * poll that fetches the same update again carries the same version. */
+			const gchar *dedup_conv = conversationLink ? teams_thread_url_to_name(conversationLink) : NULL;
+			const gchar *version = json_object_get_string_member(resource, "version");
+			GString *update = g_string_new(NULL);
+			if (version != NULL)
+				g_string_append_printf(update, "v%s", version);
+			if (properties != NULL && json_object_has_member(properties, "deletetime"))
+				g_string_append(update, "deleted");
+			if (properties != NULL && json_object_has_member(properties, "emotions")) {
+				JsonArray *emotions = json_object_get_array_member(properties, "emotions");
+				guint e, elen = emotions ? json_array_get_length(emotions) : 0;
+				for (e = 0; e < elen; e++) {
+					JsonObject *emotion = json_array_get_object_element(emotions, e);
+					JsonArray *users = emotion ? json_object_get_array_member(emotion, "users") : NULL;
+					guint u, ulen = users ? json_array_get_length(users) : 0;
+					g_string_append_printf(update, ",%s:%u",
+						emotion ? json_object_get_string_member(emotion, "key") : "", ulen);
+					for (u = 0; u < ulen; u++) {
+						JsonObject *user = json_array_get_object_element(users, u);
+						const gchar *mri = user ? json_object_get_string_member(user, "mri") : NULL;
+						g_string_append_printf(update, ";%s", mri ? mri : "");
+					}
+				}
+			}
+			gchar *dedup_key = g_strdup_printf("%s|%s|%s|%s", dedup_conv ? dedup_conv : "", dedup_id,
+				skypeeditedid ? skypeeditedid : "", update->str);
+			g_string_free(update, TRUE);
+			g_free(dedup_id);
+			if (g_hash_table_contains(sa->received_messages_hash, dedup_key)) {
+				g_free(dedup_key);
+				g_strfreev(messagetype_parts);
+				return;
+			}
+			/* Bound the cache: the poll advances its cursor, so keys older than the
+			 * current re-fetch window are never looked up again. Once it grows past the
+			 * cap, drop the lot — worst case a very old message could be re-shown once. */
+			if (g_hash_table_size(sa->received_messages_hash) >= TEAMS_MAX_DEDUP_CACHE)
+				g_hash_table_remove_all(sa->received_messages_hash);
+			g_hash_table_insert(sa->received_messages_hash, dedup_key, dedup_key); /* not g_hash_table_add: GLib 2.28 on Win32 */
+		}
+	}
+
+	/* After the dedup above, so the echo of a message we sent has its key recorded too and a
+	 * later poll that fetches it again drops it there. */
 	if (clientmessageid && *clientmessageid && g_hash_table_remove(sa->sent_messages_hash, clientmessageid)) {
 		// We sent this message from here already
 		g_strfreev(messagetype_parts);
 		return;
 	}
 	
-	if (json_object_has_member(resource, "skypeeditedid")) {
-		skypeeditedid = json_object_get_string_member(resource, "skypeeditedid");
-	}
-	if (json_object_has_member(resource, "properties")) {
-		properties = json_object_get_object_member(resource, "properties");
-		if (json_object_has_member(properties, "edittime")) {
-			skypeeditedid = json_object_get_string_member(properties, "edittime");
-		}
-		
+	if (properties != NULL) {
 		//TODO use "importance" for nudges
 		//purple_prpl_got_attention(pc, username, 0);
 		//purple_prpl_got_attention_in_chat(pc, id, username, 0);
@@ -539,7 +771,6 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 		}
 
 		// other properties:
-		// * mentions
 		// * cards
 		// * importance
 		// * subject
@@ -656,6 +887,12 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 				return;
 			}
 
+			PurpleMessageFlags flags = teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND : PURPLE_MESSAGE_RECV;
+			if ((flags & PURPLE_MESSAGE_RECV) && teams_message_mentions_self(sa, properties))
+				flags |= PURPLE_MESSAGE_NICK;
+			if (is_whisper)
+				flags |= PURPLE_MESSAGE_WHISPER;
+
 			// Hard reset cbflags even if user changed settings while someone typing message.
 			cb = purple_chat_conversation_find_user(chatconv, from);
 			if (cb != NULL) {
@@ -705,7 +942,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 			} else if (purple_strequal(messagetype, "RichText/Media_Card")) {
 				gchar *card_html = teams_parse_media_card_content(content);
 				if (card_html != NULL) {
-					purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, (teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND : PURPLE_MESSAGE_RECV) | (is_whisper ? PURPLE_MESSAGE_WHISPER : 0), card_html, composetimestamp);
+					purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, flags, card_html, composetimestamp);
 					g_free(card_html);
 					g_free(convname);
 					g_strfreev(messagetype_parts);
@@ -740,7 +977,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 					html = purple_markup_escape_text(temp, -1);
 					g_free(temp);
 				} else {
-					html = teams_meify(content, skypeemoteoffset);
+					html = teams_format_quotes(sa, chatconv, resource, from, teams_meify(content, skypeemoteoffset));
 				}
 
 				if (skypeeditedid && *skypeeditedid) {
@@ -772,14 +1009,20 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 						//TODO include a portion of the original string (in html)
 						//TODO list names of users   "users":[{"mri":"8:orgid:..."},{"mri":"..."}]
 						//for (j = 0; j < emotion_users_count; j++) {
-						g_string_append_printf(emotion_text, _("%u users reacted with a :%s:\n"), emotion_users_count, emotion_name);
+						gchar *emoji = teams_reaction_emoji(emotion_name);
+						g_string_append_printf(emotion_text, _("%u users reacted with %s\n"), emotion_users_count, emoji);
+						g_free(emoji);
 					}
 					
-					g_free(html);
-					if (emotion_text->str && *emotion_text->str) {
-						html = g_strconcat("<b>", emotion_text->str, "</b>", NULL);
+					if (!teams_processing_message_update && html != NULL && *html) {
+						html = teams_append_reactions(properties, html, emotion_text);
 					} else {
-						html = NULL;
+						g_free(html);
+						if (emotion_text->str && *emotion_text->str) {
+							html = g_strconcat("<b>", emotion_text->str, "</b>", NULL);
+						} else {
+							html = NULL;
+						}
 					}
 					g_string_free(emotion_text, TRUE);
 					
@@ -793,7 +1036,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 			if (html != NULL && *html) {
 				teams_find_incoming_img(sa, conv, composetimestamp, from, &html);
 				
-				purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, (teams_is_user_self(sa, from) ? PURPLE_MESSAGE_SEND : PURPLE_MESSAGE_RECV) | (is_whisper ? PURPLE_MESSAGE_WHISPER : 0), html, composetimestamp);
+				purple_serv_got_chat_in(sa->pc, g_str_hash(chatname), from, flags, html, composetimestamp);
 				
 				g_free(html);
 			}
@@ -1089,7 +1332,7 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 						html = purple_markup_escape_text(temp, -1);
 						g_free(temp);
 					} else {
-						html = teams_meify(content, skypeemoteoffset);
+						html = teams_format_quotes(sa, NULL, resource, from, teams_meify(content, skypeemoteoffset));
 					}
 				}
 
@@ -1124,16 +1367,22 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 							
 							if (!teams_is_user_self(sa, buddyid)) {
 								//TODO include a portion of the original string (in html)
-								g_string_append_printf(emotion_text, _("Reacted with a :%s:\n"), emotion_name);
+								gchar *emoji = teams_reaction_emoji(emotion_name);
+								g_string_append_printf(emotion_text, _("Reacted with %s\n"), emoji);
+								g_free(emoji);
 							}
 						}
 					}
 					
-					g_free(html);
-					if (emotion_text->str && *emotion_text->str) {
-						html = g_strconcat("<b>", emotion_text->str, "</b>", NULL);
+					if (!teams_processing_message_update && html != NULL && *html) {
+						html = teams_append_reactions(properties, html, emotion_text);
 					} else {
-						html = NULL;
+						g_free(html);
+						if (emotion_text->str && *emotion_text->str) {
+							html = g_strconcat("<b>", emotion_text->str, "</b>", NULL);
+						} else {
+							html = NULL;
+						}
 					}
 					g_string_free(emotion_text, TRUE);
 				
@@ -1487,27 +1736,35 @@ process_thread_resource(TeamsAccount *sa, JsonObject *resource)
 			if (!g_hash_table_lookup(sa->chat_to_buddy_lookup, id)) {
 				// ... and we dont know about it yet
 				
-				JsonObject *member = json_array_get_object_element(members, 0);
-				const gchar *mri = json_object_get_string_member(member, "id");
-				const gchar *buddyid = teams_strip_user_prefix(mri);
-				
-				if (teams_is_user_self(sa, buddyid)) {
+				// `members` may be absent (NULL) or have <2 entries. Bound
+				// the index-0/1 access with the length (raw json_array_get_object_element asserts on
+				// NULL/out-of-range - the `array != NULL` critical seen next to incoming messages).
+				guint mcount = members ? json_array_get_length(members) : 0;
+				JsonObject *member = mcount >= 1 ? json_array_get_object_element(members, 0) : NULL;
+				const gchar *mri = member ? json_object_get_string_member(member, "id") : NULL;
+				const gchar *buddyid = mri ? teams_strip_user_prefix(mri) : NULL;
+
+				if (buddyid && teams_is_user_self(sa, buddyid)) {
 					// There were two in the bed and the little one said....
-					member = json_array_get_object_element(members, 1);
-					mri = json_object_get_string_member(member, "id");
-					buddyid = teams_strip_user_prefix(mri);
+					// With no second member there is no peer: leave the thread unmapped rather
+					// than map it to ourselves.
+					member = mcount >= 2 ? json_array_get_object_element(members, 1) : NULL;
+					mri = member ? json_object_get_string_member(member, "id") : NULL;
+					buddyid = mri ? teams_strip_user_prefix(mri) : NULL;
 				}
-				
-				//Fetch buddy presence
-				teams_subscribe_to_single_contact_status(sa, buddyid);
-				
-				//Create an array of one to one mappings for IMs
-				g_hash_table_insert(sa->buddy_to_chat_lookup, g_strdup(buddyid), g_strdup(id));
-				g_hash_table_insert(sa->chat_to_buddy_lookup, g_strdup(id), g_strdup(buddyid));
-				
-				PurpleChatConversation *conv = purple_conversations_find_chat_with_account(id, sa->account);
-				if (conv != NULL) {
-					purple_conversation_destroy(PURPLE_CONVERSATION(conv));
+
+				if (buddyid != NULL) {
+					//Fetch buddy presence
+					teams_subscribe_to_single_contact_status(sa, buddyid);
+
+					//Create an array of one to one mappings for IMs
+					g_hash_table_insert(sa->buddy_to_chat_lookup, g_strdup(buddyid), g_strdup(id));
+					g_hash_table_insert(sa->chat_to_buddy_lookup, g_strdup(id), g_strdup(buddyid));
+
+					PurpleChatConversation *conv = purple_conversations_find_chat_with_account(id, sa->account);
+					if (conv != NULL) {
+						purple_conversation_destroy(PURPLE_CONVERSATION(conv));
+					}
 				}
 			}
 		}
@@ -1596,7 +1853,9 @@ teams_process_event_message(TeamsAccount *sa, JsonObject *message)
 	} else if (purple_strequal(resourceType, "MessageUpdate"))
 	{
 		//Message edited
+		teams_processing_message_update = TRUE;
 		process_message_resource(sa, resource);
+		teams_processing_message_update = FALSE;
 	} else {
 		purple_debug_info("teams", "Unknown resourceType '%s'\n", resourceType);
 	}
@@ -1758,6 +2017,95 @@ teams_get_thread_users(TeamsAccount *sa, const gchar *convname)
 	g_free(url);
 }
 
+/* The image addresses in a message: those teams_find_incoming_img(),
+ * teams_find_protected_image_links() and the RichText/UriObject handling
+ * download. */
+static void
+teams_collect_image_uris(JsonObject *message, GSList **uris)
+{
+	const gchar *messagetype = json_object_get_string_member(message, "messagetype");
+	const gchar *content = json_object_get_string_member(message, "content");
+	const gchar *scan, *start, *end;
+	GData *attributes;
+
+	if (content == NULL || *content == '\0') {
+		return;
+	}
+
+	if (purple_strequal(messagetype, "RichText/UriObject")) {
+		PurpleXmlNode *blob = purple_xmlnode_from_str(content, -1);
+		const gchar *uri = blob ? purple_xmlnode_get_attrib(blob, "url_thumbnail") : NULL;
+		if (uri != NULL) {
+			*uris = g_slist_prepend(*uris, g_strdup(uri));
+		}
+		if (blob != NULL) {
+			purple_xmlnode_free(blob);
+		}
+		return;
+	}
+
+	for (scan = content; purple_markup_find_tag("img", scan, &start, &end, &attributes); scan = end + 1) {
+		const gchar *itemtype = g_datalist_get_data(&attributes, "itemtype");
+		const gchar *src = g_datalist_get_data(&attributes, "src");
+		if (src != NULL && purple_strequal(itemtype, "http://schema.skype.com/AMSImage")) {
+			*uris = g_slist_prepend(*uris, g_strdup(src));
+		}
+		g_datalist_clear(&attributes);
+	}
+	for (scan = content; purple_markup_find_tag("a", scan, &start, &end, &attributes); scan = end + 1) {
+		const gchar *href = g_datalist_get_data(&attributes, "href");
+		if (href != NULL && teams_uri_is_protected_image(href)) {
+			*uris = g_slist_prepend(*uris, g_strdup(href));
+		}
+		g_datalist_clear(&attributes);
+	}
+}
+
+/* History messages held while their images download */
+typedef struct {
+	GSList *messages; /* JsonObject*, ref'd, oldest first */
+} TeamsHistoryBatch;
+
+static void
+teams_history_batch_write(TeamsAccount *sa, gpointer data)
+{
+	TeamsHistoryBatch *batch = data;
+	GSList *l;
+
+	for (l = batch->messages; l != NULL; l = l->next) {
+		if (sa != NULL) {
+			process_message_resource(sa, (JsonObject *) l->data);
+		}
+		json_object_unref((JsonObject *) l->data);
+	}
+	g_slist_free(batch->messages);
+	g_free(batch);
+}
+
+/* Writes history messages (ref'd, oldest first; the list is taken) once
+ * their images are downloaded. Written straight away, an image only arrived
+ * after the whole history and was added at the end of the conversation. */
+static void
+teams_history_batch_process(TeamsAccount *sa, GSList *messages)
+{
+	TeamsHistoryBatch *batch = g_new0(TeamsHistoryBatch, 1);
+	GSList *uris = NULL, *l;
+
+	batch->messages = messages;
+	if (!purple_strequal(purple_core_get_ui(), "BitlBee")) {
+		for (l = messages; l != NULL; l = l->next) {
+			teams_collect_image_uris((JsonObject *) l->data, &uris);
+		}
+	}
+
+	if (uris == NULL) {
+		teams_history_batch_write(sa, batch);
+		return;
+	}
+	teams_prefetch_images(sa, uris, teams_history_batch_write, batch);
+	g_slist_free_full(uris, g_free);
+}
+
 static void
 teams_got_conv_history(TeamsAccount *sa, JsonNode *node, gpointer user_data)
 {
@@ -1772,16 +2120,20 @@ teams_got_conv_history(TeamsAccount *sa, JsonNode *node, gpointer user_data)
 	
 	messages = json_object_get_array_member(obj, "messages");
 	length = json_array_get_length(messages);
+	GSList *batch = NULL;
 	for(index = length - 1; index >= 0; index--)
 	{
 		JsonObject *message = json_array_get_object_element(messages, index);
 		const gchar *composetime = json_object_get_string_member(message, "composetime");
 		gint composetimestamp = (gint) purple_str_to_time(composetime, TRUE, NULL, NULL, NULL);
 		
-		if (composetimestamp > since) {
-			process_message_resource(sa, message);
+		// >=, as in teams_got_all_convs(): the cursor is in whole seconds, and the dedup in
+		// process_message_resource() drops a message from that second that was already shown.
+		if (composetimestamp >= since) {
+			batch = g_slist_prepend(batch, json_object_ref(message));
 		}
 	}
+	teams_history_batch_process(sa, g_slist_reverse(batch));
 }
 
 void
@@ -1900,12 +2252,8 @@ teams_got_conv_history_paginated(TeamsAccount *sa, JsonNode *node, gpointer user
 	// order in the chat window, regardless of the order the pages arrived.
 	//
 	fetch->all_messages = g_slist_sort(fetch->all_messages, compare_message_composetime);
-	GSList *l;
-	for (l = fetch->all_messages; l; l = l->next) {
-		process_message_resource(sa, (JsonObject *) l->data);
-		json_object_unref((JsonObject *) l->data);
-	}
-	g_slist_free(fetch->all_messages);
+	teams_history_batch_process(sa, fetch->all_messages); /* takes the list */
+	fetch->all_messages = NULL;
 
 	g_free(fetch->convname);
 	g_free(fetch);
@@ -1945,6 +2293,19 @@ teams_get_conversation_history(TeamsAccount *sa, const gchar *convname)
 }
 
 static void
+teams_poll_convs_err_cb(TeamsAccount *sa, const gchar *data, gssize len, gpointer user_data)
+{
+	/* A failed fetch from a login already closed: its account is freed, and the write below
+	 * would land in freed memory. teams_got_all_convs() checks the same way. */
+	if (!teams_account_is_live(sa))
+		return;
+
+	/* Conversations fetch failed (no parseable body) — release the poll guard so the
+	 * next tick can retry instead of the poll wedging forever. */
+	sa->poll_in_flight = FALSE;
+}
+
+static void
 teams_got_all_convs(TeamsAccount *sa, JsonNode *node, gpointer user_data)
 {
 	gint since = GPOINTER_TO_INT(user_data);
@@ -1953,15 +2314,21 @@ teams_got_all_convs(TeamsAccount *sa, JsonNode *node, gpointer user_data)
 	gint index, length;
 	
 	// bail on a late conversation list for an account freed by a re-login flap: the loop below
-	// fetches history with sa, past process_conversation_resource()'s own check.
+	// fetches history with sa, past process_conversation_resource()'s own check. Before the
+	// poll_in_flight write, which would touch the freed account too.
 	if (!teams_account_is_live(sa))
 		return;
-	
+
+	/* The (possibly poll-driven) conversations fetch has returned — release the guard. */
+	sa->poll_in_flight = FALSE;
+
 	if (node == NULL || json_node_get_node_type(node) != JSON_NODE_OBJECT)
 		return;
 	obj = json_node_get_object(node);
-	
+
 	conversations = json_object_get_array_member(obj, "conversations");
+	if (conversations == NULL)
+		return;
 	length = json_array_get_length(conversations);
 	for(index = 0; index < length; index++) {
 		JsonObject *conversation = json_array_get_object_element(conversations, index);
@@ -1978,7 +2345,10 @@ teams_got_all_convs(TeamsAccount *sa, JsonNode *node, gpointer user_data)
 			// Check if it's a one-to-one before we fetch history
 			process_conversation_resource(sa, conversation);
 			
-			if (composetimestamp > since) {
+			// >=: the cursor is in whole seconds, so another message can share its second.
+			// The history request starts at the cursor's second, and the dedup in
+			// process_message_resource() drops what was already shown.
+			if (composetimestamp >= since) {
 				teams_get_conversation_history_since(sa, id, since);
 			}
 		}
@@ -1991,15 +2361,27 @@ teams_get_all_conversations_since(TeamsAccount *sa, gint since)
 	gchar *url;
 	url = g_strdup_printf(TEAMS_CONTACTS_PATH_PREFIX "/v1/users/ME/conversations?startTime=%d000&pageSize=100&view=msnp24Equivalent&targetType=Passport|Skype|Lync|Thread|PSTN|Agent", since);
 	
-	teams_post_or_get(sa, TEAMS_METHOD_GET | TEAMS_METHOD_SSL, TEAMS_CONTACTS_HOST, url, NULL, teams_got_all_convs, GINT_TO_POINTER(since), TRUE);
-	
+	teams_post_or_get_with_error(sa, TEAMS_METHOD_GET | TEAMS_METHOD_SSL, TEAMS_CONTACTS_HOST, url, NULL, teams_got_all_convs, teams_poll_convs_err_cb, GINT_TO_POINTER(since), TRUE);
+
 	g_free(url);
 }
 
 void
 teams_get_offline_history(TeamsAccount *sa)
 {
-	teams_get_all_conversations_since(sa, purple_account_get_int(sa->account, "last_message_timestamp", ((gint) time(NULL))));
+	/* The poll cursor. It MUST be seeded once to a fixed value: if we let it
+	 * default to time(NULL) on every call, each poll tick asks for messages since
+	 * "now", an always-forward-empty window, so a live message lands in the gap
+	 * between its send time and the next tick's cursor and is never fetched (the
+	 * cursor only advances when a message is received -> bootstrapping deadlock).
+	 * Seed it to now on first use so subsequent polls query [seed, now] and catch
+	 * new messages; process_message_resource() dedups re-fetched ones by server id. */
+	gint since = purple_account_get_int(sa->account, "last_message_timestamp", 0);
+	if (since == 0) {
+		since = (gint) time(NULL);
+		purple_account_set_int(sa->account, "last_message_timestamp", since);
+	}
+	teams_get_all_conversations_since(sa, since);
 }
 
 
@@ -2770,19 +3152,17 @@ teams_send_typing(PurpleConnection *pc, const gchar *name, PurpleIMTypingState s
 {
 	TeamsAccount *sa = purple_connection_get_protocol_data(pc);
 
-#ifdef ENABLE_TEAMS_PERSONAL
-	if (G_UNLIKELY(strchr(name, ':') == NULL)) {
-		// Send Skype messages without using a thread
-		g_hash_table_insert(sa->buddy_to_chat_lookup, g_strdup(name), g_strconcat("8:", name, NULL));
-	}
-#endif
-	
+	/* Personal/TFL: do NOT inject a legacy "8:<user>" mapping here. Consumer 1:1s
+	 * are threads (19:uni01_...), and poisoning buddy_to_chat_lookup with "8:<user>"
+	 * would also break teams_send_im (it 404s on the consumer backend). Only send a
+	 * typing indicator if we already know the real thread; otherwise skip it (typing
+	 * is best-effort and the thread gets learned/created on the first real send). */
 	const gchar *channel = g_hash_table_lookup(sa->buddy_to_chat_lookup, name);
-	
+
 	if (channel) {
 		return teams_conv_send_typing_to_channel(sa, channel, state);
 	}
-	
+
 	return 0;
 }
 
@@ -3039,20 +3419,18 @@ const gchar *who, const gchar *message, PurpleMessageFlags flags)
 	
 	if (TEAMS_BUDDY_IS_NOTIFICATIONS(who)) {
 		convname = who;
-#ifdef ENABLE_TEAMS_PERSONAL
-	} else if (G_UNLIKELY(strchr(who, ':') == NULL)) {
-		// Send Skype messages without using a thread
-		gchar *direct_convname = g_strconcat("8:", who, NULL);
-		g_hash_table_insert(sa->buddy_to_chat_lookup, g_strdup(who), direct_convname);
-		convname = direct_convname;
-#endif
 	} else {
+		/* Personal/TFL: consumer/TFL 1:1 chats flow through the Teams THREAD model
+		 * (19:uni01_...@thread.v2), same as corporate — NOT the legacy Skype peer-to-peer
+		 * "8:<user>" form, which the consumer backend (chatsvc/consumer) 404s. Resolve the
+		 * buddy to its known 1:1 thread; if we haven't learned it yet, fall through to
+		 * teams_initiate_chat() below, which creates/redirects to the uniquerosterthread. */
 		convname = g_hash_table_lookup(sa->buddy_to_chat_lookup, who);
 	}
-	
+
 	//convname should be like
 	//19:{guid of user1}_{guid of user2}@unq.gpl.spaces
-	
+
 	if (!convname) {
 		teams_initiate_chat(sa, who, TRUE, message);
 		return 0;

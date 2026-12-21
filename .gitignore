@@ -9,3 +9,5 @@ libteams-personal.dll
 *.xml
 *.deb
 results/
+tests/test_call_sdp
+tests/test_quote

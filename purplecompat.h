@@ -187,6 +187,7 @@ purple_chat_conversation_find_user(PurpleChatConversation *chat, const char *nam
 }
 #define purple_chat_user_get_flags(cb)     purple_conv_chat_user_get_flags(g_dataset_get_data((cb), "chat"), (cb)->name)
 #define purple_chat_user_set_flags(cb, f)  purple_conv_chat_user_set_flags(g_dataset_get_data((cb), "chat"), (cb)->name, (f))
+#define purple_chat_user_get_alias(cb)     ((cb)->alias)
 static inline void
 purple_chat_user_set_alias(PurpleChatUser *cb, const gchar *alias)
 {
@@ -242,6 +243,7 @@ purple_chat_user_set_alias(PurpleChatUser *cb, const gchar *alias)
 
 #define purple_account_privacy_deny_add     purple_privacy_deny_add
 #define purple_account_privacy_deny_remove  purple_privacy_deny_remove
+#define purple_account_privacy_check        purple_privacy_check
 #define purple_account_set_password(account, password, dummy1, dummy2) \
 		purple_account_set_password(account, password);
 #define purple_account_set_private_alias    purple_account_set_alias

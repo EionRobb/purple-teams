@@ -22,6 +22,39 @@
 #include "teams_messages.h"
 #include "teams_util.h"
 #include "teams_trouter.h"
+#ifdef TEAMS_CALLING
+#include "teams_calling.h"
+#endif
+
+#ifdef ENABLE_TEAMS_PERSONAL
+/* Personal/TFL: real-time message delivery via Trouter push does not work for
+ * consumer (Teams-for-Life) accounts — new messages arrive as neither a /messaging
+ * EventMessage nor a trouter.message_loss (only presence pushes route through). So we
+ * poll for new messages on a timer; teams_get_offline_history() fetches conversations
+ * since the advancing cursor, and process_message_resource() dedups by server id so
+ * re-fetched messages are never re-delivered. */
+static gboolean
+teams_poll_messages(gpointer user_data)
+{
+	TeamsAccount *sa = user_data;
+
+	if (!PURPLE_CONNECTION_IS_VALID(sa->pc)) {
+		sa->poll_timeout = 0;
+		return G_SOURCE_REMOVE;
+	}
+
+	/* Don't stack fetches: if the previous poll's conversations request hasn't
+	 * completed (slow network), skip this tick. teams_got_all_convs() and the fetch
+	 * error callback clear the flag, so a failed request can't wedge polling. */
+	if (sa->poll_in_flight) {
+		purple_debug_info("teams", "poll: previous fetch still in flight, skipping tick\n");
+		return G_SOURCE_CONTINUE;
+	}
+	sa->poll_in_flight = TRUE;
+	teams_get_offline_history(sa);
+	return G_SOURCE_CONTINUE;
+}
+#endif /* ENABLE_TEAMS_PERSONAL */
 
 void
 teams_do_all_the_things(TeamsAccount *sa)
@@ -44,16 +77,36 @@ teams_do_all_the_things(TeamsAccount *sa)
 	} else {
 		teams_get_self_details(sa);
 		
-		if (sa->authcheck_timeout) 
+		if (sa->authcheck_timeout)
 			g_source_remove(sa->authcheck_timeout);
 		teams_check_authrequests(sa);
 		sa->authcheck_timeout = g_timeout_add_seconds(120, (GSourceFunc)teams_check_authrequests, sa);
 		purple_connection_set_state(sa->pc, PURPLE_CONNECTION_CONNECTED);
+		/* Personal/TFL: mark full setup done so the async teams_get_self_details
+		 * callback below (teams_got_self_details) does not recurse into this function
+		 * again. Replaces the old IS_CONNECTED re-entry guard, which our early-connect
+		 * fix would otherwise have tripped early (skipping this whole block). */
+		sa->logged_in = TRUE;
 
 		teams_get_friend_list(sa);
 		teams_trouter_begin(sa);
-		
+
+#ifdef TEAMS_CALLING
+		/* tell the call front end, if any, that this account is signed in. Calls need the trouter
+		 * too: until it registers, a dial fails ("no trouter surl") and no call comes in. */
+		teams_calling_account_connected(sa);
+#endif
+
 		teams_get_offline_history(sa);
+
+#ifdef ENABLE_TEAMS_PERSONAL
+		/* Personal/TFL: periodic message poll (real-time Trouter push is
+		 * dead for consumer accounts). Dedup in process_message_resource() keeps
+		 * re-fetches from duplicating already-shown messages. */
+		if (sa->poll_timeout)
+			g_source_remove(sa->poll_timeout);
+		sa->poll_timeout = g_timeout_add_seconds(TEAMS_MESSAGE_POLL_SECONDS, teams_poll_messages, sa);
+#endif /* ENABLE_TEAMS_PERSONAL */
 
 		teams_set_status(sa->account, purple_account_get_active_status(sa->account));
 		teams_idle_update(sa);
@@ -440,6 +493,7 @@ static gulong conversation_updated_signal = 0;
 static gulong conversation_updated_title_signal = 0;
 static gulong chat_conversation_typing_signal = 0;
 static gulong im_conversation_created_signal = 0;
+static gulong im_conversation_deleting_signal = 0;
 
 static void
 teams_conversation_updated_title(PurpleConversation *conv, PurpleConversationUpdateType type)
@@ -599,6 +653,48 @@ teams_account_mark_dead(TeamsAccount *sa)
 		g_hash_table_remove(teams_live_accounts, sa);
 }
 
+static gboolean
+teams_dedup_key_in_conv(gpointer key, gpointer value, gpointer prefix)
+{
+	(void) value;
+	return g_str_has_prefix(key, prefix);
+}
+
+/* An IM conversation that is closed forgets which of its messages were shown: opening it again
+ * in the same login fetches its history (teams_im_conversation_created), and the dedup in
+ * process_message_resource() would otherwise drop every message of it shown before. The dedup
+ * keys start with the conversation's thread name. */
+static void
+teams_im_conversation_deleting(PurpleConversation *conv)
+{
+	PurpleConnection *pc;
+	TeamsAccount *sa;
+	const gchar *convname;
+	gchar *prefix;
+
+	if (!PURPLE_IS_IM_CONVERSATION(conv))
+		return;
+
+	pc = purple_conversation_get_connection(conv);
+	if (!PURPLE_CONNECTION_IS_CONNECTED(pc))
+		return;
+
+	if (!purple_strequal(purple_protocol_get_id(purple_connection_get_protocol(pc)), TEAMS_PLUGIN_ID))
+		return;
+
+	sa = purple_connection_get_protocol_data(pc);
+	if (sa == NULL || sa->buddy_to_chat_lookup == NULL || sa->received_messages_hash == NULL)
+		return;
+
+	convname = g_hash_table_lookup(sa->buddy_to_chat_lookup, purple_conversation_get_name(conv));
+	if (convname == NULL || *convname == '\0')
+		return;
+
+	prefix = g_strconcat(convname, "|", NULL);
+	g_hash_table_foreach_remove(sa->received_messages_hash, teams_dedup_key_in_conv, prefix);
+	g_free(prefix);
+}
+
 static void
 teams_login(PurpleAccount *account)
 {
@@ -622,6 +718,7 @@ teams_login(PurpleAccount *account)
 	sa->pc = pc;
 	sa->cookie_jar = purple_http_cookie_jar_new();
 	sa->sent_messages_hash = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	sa->received_messages_hash = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	sa->buddy_to_chat_lookup = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	sa->chat_to_buddy_lookup = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	sa->calendar_reminder_timeouts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
@@ -648,12 +745,28 @@ teams_login(PurpleAccount *account)
 		sa->tenant = g_strdup(tenant);
 	}
 	
-	if (password && *password) {
+	if (password && *password && !purple_strequal(password, "devicecode")
+			&& !g_str_has_prefix(password, "webauth:")) {
 		sa->refresh_token = g_strdup(password);
 		purple_connection_update_progress(pc, _("Authenticating"), 1, 3);
 		teams_oauth_refresh_token(sa);
 	} else {
-		teams_do_devicecode_login(sa);
+		/* Credential is the "devicecode" sentinel, empty, or a "webauth:<redirect
+		 * URL>" captured by an embedding OAuth browser. (Some transports reject an
+		 * EMPTY stored password before login is even called, so accounts may store a
+		 * non-empty sentinel instead.)
+		 *
+		 * Personal/TFL: (1) a "webauth:" auth-code URL -> exchange it for tokens; else
+		 * (2) the interactive device-code flow. A refresh_token saved by an earlier
+		 * login is the password itself and takes the branch above; that is also why a
+		 * one-shot "webauth:" code is never replayed: once exchanged, the password is
+		 * overwritten with the refresh_token. */
+		if (password && g_str_has_prefix(password, "webauth:")) {
+			purple_debug_info("teams", "Using webauth auth-code from OAuth browser\n");
+			teams_do_authcode_login(sa, password + strlen("webauth:"));
+		} else {
+			teams_do_devicecode_login(sa);
+		}
 	}
 	
 	if (!conversation_updated_signal) {
@@ -671,6 +784,9 @@ teams_login(PurpleAccount *account)
 	}
 	if (!im_conversation_created_signal) {
 		im_conversation_created_signal = purple_signal_connect(purple_conversations_get_handle(), "conversation-created", purple_connection_get_protocol(pc), PURPLE_CALLBACK(teams_im_conversation_created), NULL);
+	}
+	if (!im_conversation_deleting_signal) {
+		im_conversation_deleting_signal = purple_signal_connect(purple_conversations_get_handle(), "deleting-conversation", purple_connection_get_protocol(pc), PURPLE_CALLBACK(teams_im_conversation_deleting), NULL);
 	}
 	// Setup callbacks for the preferences.
 	// handle = purple_proxy_get_handle();
@@ -719,6 +835,12 @@ teams_close(PurpleConnection *pc)
 	if (sa->subscription_flush_timer)         { g_source_remove(sa->subscription_flush_timer); sa->subscription_flush_timer = 0; }
 	// Trouter timeouts handled in teams_trouter_stop()
 
+#ifdef TEAMS_CALLING
+	// End this account's call and stop its media engine before the HTTP connections are
+	// cancelled, so nothing keeps pointing at sa.
+	teams_calling_close(sa);
+#endif
+
 	teams_logout(sa);
 	
 	purple_debug_info("teams", "destroying incomplete connections\n");
@@ -758,6 +880,7 @@ teams_close(PurpleConnection *pc)
 	g_queue_free(sa->processed_event_messages);
 	
 	g_hash_table_destroy(sa->sent_messages_hash);
+	g_hash_table_destroy(sa->received_messages_hash);
 	g_hash_table_destroy(sa->buddy_to_chat_lookup);
 	g_hash_table_destroy(sa->chat_to_buddy_lookup);
 	g_hash_table_destroy(sa->calendar_reminder_timeouts);
@@ -787,6 +910,7 @@ teams_close(PurpleConnection *pc)
 	g_free(sa->substrate_access_token);
 	g_free(sa->csa_access_token);
 	g_free(sa->presence_access_token);
+	g_free(sa->mt_access_token);
 	g_free(sa->id_token);
 	g_free(sa->refresh_token);
 	g_free(sa->region);
@@ -1065,7 +1189,7 @@ plugin_load(PurplePlugin *plugin
 						NULL);
 	
 	purple_signal_connect(purple_get_core(), "uri-handler", plugin, PURPLE_CALLBACK(teams_uri_handler), NULL);
-	
+
 	return TRUE;
 }
 
@@ -1371,6 +1495,11 @@ teams_protocol_roomlist_iface_init(PurpleProtocolRoomlistIface *prpl_info)
 	plugin->info = info;
 
 #ifdef ENABLE_TEAMS_PERSONAL
+	/* Personal/TFL: build the personal/consumer flavour (Skype/live.com
+	 * endpoints + personal OAuth client id) for personal Microsoft accounts —
+	 * the work/school build hits "Guest user OID is missing. User is not
+	 * redeemed." at teams.microsoft.com for these. Use the distinct personal
+	 * prpl id so this can run side by side with the work build. */
 	plugin->info->id = TEAMS_PERSONAL_PLUGIN_ID;
 	plugin->info->name = "Teams (Personal/Free)";
 	prpl_info->list_icon = teams_personal_list_icon;
