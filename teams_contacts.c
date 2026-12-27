@@ -222,7 +222,11 @@ teams_get_icon_now(PurpleBuddy *buddy)
 		gchar *self_guid_escaped = g_strdup(purple_url_encode(self_guid));
 		//https://teams.microsoft.com/api/mt/apac/beta/users/.../profilepicturev2?displayname=Eion%20Robb&size=HR96x96
 		//https://teams.microsoft.com/api/mt/part/au-01/beta/users/...myid.../profilepicturev2/8:orgid:userid?displayname=Eion%20Robb&size=HR196x196&ETag=1704940983743
-		url = g_strdup_printf("https://" TEAMS_BASE_ORIGIN_HOST TEAMS_PROFILES_PREFIX "users/%s/profilepicturev2/%s%s?size=HR128x128", self_guid_escaped, teams_user_url_prefix(buddy_name), purple_url_encode(buddy_name));
+		gchar *picture_path = g_strdup_printf(TEAMS_PROFILES_PREFIX "users/%s/profilepicturev2/%s%s?size=HR128x128", self_guid_escaped, teams_user_url_prefix(buddy_name), purple_url_encode(buddy_name));
+		gchar *region_path = teams_region_url_path(sa, picture_path);
+		url = g_strconcat("https://" TEAMS_BASE_ORIGIN_HOST, region_path, NULL);
+		g_free(region_path);
+		g_free(picture_path);
 
 		g_free(self_guid_escaped);
 

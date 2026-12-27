@@ -238,6 +238,11 @@ struct _TeamsAccount {
 	gint registration_expiry;
 	gint vdms_expiry;
 	gchar *region;
+	/* Work accounts: where this tenant's services are, from regionGtms in the authz
+	 * response. NULL: the compiled-in ones. See teams_region_services_set(). */
+	gchar *chat_service_host;   /* e.g. "de.ng.msg.teams.microsoft.com" */
+	gchar *middle_tier_path;    /* e.g. "/api/mt/emea" */
+	gchar *presence_ups_path;   /* e.g. "/ups/emea" */
 	
 	//teams
 	gchar *id_token;

@@ -76,6 +76,118 @@ teams_post_or_get_cb(PurpleHttpConnection *http_conn, PurpleHttpResponse *respon
 	teams_destroy_connection(conn);
 }
 
+/* The host and paths that are compiled in belong to one region: the messaging host is
+ * "apac.ng.msg.teams.microsoft.com", and the paths on teams.microsoft.com name "apac" or the
+ * partition "au-01". A tenant elsewhere is answered through them too, but its requests then
+ * go by way of that region. The authz response says where the tenant's own services are. */
+#ifndef ENABLE_TEAMS_PERSONAL
+#define TEAMS_REGION_MSG_SUFFIX ".ng.msg.teams.microsoft.com"
+
+static gchar *
+teams_region_gtm(JsonObject *region_gtms, const gchar *name, const gchar *prefix)
+{
+	const gchar *value;
+
+	if (region_gtms == NULL || !json_object_has_member(region_gtms, name)) {
+		return NULL;
+	}
+	value = json_node_get_value_type(json_object_get_member(region_gtms, name)) == G_TYPE_STRING ?
+		json_object_get_string_member(region_gtms, name) : NULL;
+	if (value == NULL || !g_str_has_prefix(value, prefix)) {
+		return NULL;
+	}
+	return g_strdup(value + strlen(prefix));
+}
+
+/* A host name or path taken from the response goes into our requests: letters, digits, '-' and
+ * separator only, and something between the separators. */
+static gboolean
+teams_region_value_ok(const gchar *value, gchar separator)
+{
+	const gchar *p;
+
+	if (value == NULL || *value == '\0' || *value == separator) {
+		return FALSE;
+	}
+	for (p = value; *p != '\0'; p++) {
+		if (!g_ascii_isalnum(*p) && *p != '-' && *p != separator) {
+			return FALSE;
+		}
+		if (*p == separator && (p[1] == separator || p[1] == '\0')) {
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+#endif /* !ENABLE_TEAMS_PERSONAL */
+
+void
+teams_region_services_set(TeamsAccount *sa, JsonObject *region_gtms)
+{
+#ifndef ENABLE_TEAMS_PERSONAL
+	gchar *value;
+#endif
+
+	g_free(sa->chat_service_host);
+	g_free(sa->middle_tier_path);
+	g_free(sa->presence_ups_path);
+	sa->chat_service_host = NULL;
+	sa->middle_tier_path = NULL;
+	sa->presence_ups_path = NULL;
+
+#ifndef ENABLE_TEAMS_PERSONAL
+	/* "https://de.ng.msg.teams.microsoft.com" */
+	value = teams_region_gtm(region_gtms, "chatService", "https://");
+	if (teams_region_value_ok(value, '.') && g_str_has_suffix(value, TEAMS_REGION_MSG_SUFFIX) &&
+			strlen(value) > strlen(TEAMS_REGION_MSG_SUFFIX)) {
+		sa->chat_service_host = value;
+	} else {
+		g_free(value);
+	}
+
+	/* "https://teams.microsoft.com/api/mt/emea" */
+	value = teams_region_gtm(region_gtms, "middleTier", "https://" TEAMS_BASE_ORIGIN_HOST "/api/mt/");
+	if (teams_region_value_ok(value, '/')) {
+		sa->middle_tier_path = g_strconcat("/api/mt/", value, NULL);
+	}
+	g_free(value);
+
+	/* "https://teams.microsoft.com/ups/emea" */
+	value = teams_region_gtm(region_gtms, "presenceUPS", "https://" TEAMS_BASE_ORIGIN_HOST "/ups/");
+	if (teams_region_value_ok(value, '/')) {
+		sa->presence_ups_path = g_strconcat("/ups/", value, NULL);
+	}
+	g_free(value);
+#else
+	(void) region_gtms;
+#endif
+}
+
+gchar *
+teams_region_url_path(TeamsAccount *sa, const gchar *path)
+{
+#ifndef ENABLE_TEAMS_PERSONAL
+	static const struct { const gchar *compiled; gboolean middle_tier; } regional[] = {
+		{"/api/mt/part/au-01/", TRUE},
+		{"/api/mt/apac/", TRUE},
+		{"/ups/apac/", FALSE},
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(regional); i++) {
+		const gchar *own = regional[i].middle_tier ? sa->middle_tier_path : sa->presence_ups_path;
+
+		if (own != NULL && g_str_has_prefix(path, regional[i].compiled)) {
+			/* keep the '/' that ends the compiled-in part */
+			return g_strconcat(own, path + strlen(regional[i].compiled) - 1, NULL);
+		}
+	}
+#else
+	(void) sa;
+#endif
+	return g_strdup(path);
+}
+
 TeamsConnection *teams_post_or_get_with_error(TeamsAccount *sa, TeamsMethod method,
 		const gchar *host, const gchar *url, const gchar *postdata,
 		TeamsProxyCallbackFunc callback_func, TeamsProxyCallbackErrorFunc error_callback_func,
@@ -91,7 +203,19 @@ TeamsConnection *teams_post_or_get_with_error(TeamsAccount *sa, TeamsMethod meth
 	g_return_val_if_fail(url != NULL, NULL);
 	g_return_val_if_fail(sa && sa->conns != NULL, NULL);
 	
-	real_url = g_strdup_printf("%s://%s%s", method & TEAMS_METHOD_SSL ? "https" : "http", host, url);
+	{
+		/* host and url themselves stay as they are: the headers below are chosen by them */
+		const gchar *real_host = host;
+		gchar *real_path = NULL;
+
+		if (g_str_equal(host, TEAMS_CONTACTS_HOST) && sa->chat_service_host != NULL) {
+			real_host = sa->chat_service_host;
+		} else if (g_str_equal(host, TEAMS_BASE_ORIGIN_HOST)) {
+			real_path = teams_region_url_path(sa, url);
+		}
+		real_url = g_strdup_printf("%s://%s%s", method & TEAMS_METHOD_SSL ? "https" : "http", real_host, real_path ? real_path : url);
+		g_free(real_path);
+	}
 	
 	purple_debug_info("teams", "Fetching url %s\n", real_url);
 	

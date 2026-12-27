@@ -916,6 +916,9 @@ teams_close(PurpleConnection *pc)
 	g_free(sa->id_token);
 	g_free(sa->refresh_token);
 	g_free(sa->region);
+	g_free(sa->chat_service_host);
+	g_free(sa->middle_tier_path);
+	g_free(sa->presence_ups_path);
 	g_free(sa->messages_cursor);
 	g_free(sa->tenant);
 	
