@@ -1709,7 +1709,8 @@ teams_close_mistaken_group_chat(TeamsAccount *sa, const gchar *id)
 			g_hash_table_foreach_remove(sa->received_messages_hash, teams_dedup_key_of_thread, prefix);
 			g_free(prefix);
 		}
-		teams_get_conversation_history_since(sa, id, first_shown);
+		/* every page back to that time; the fetch leaves out the second it is given */
+		teams_fetch_conv_history_paginated(sa, id, first_shown - 1);
 	}
 }
 
