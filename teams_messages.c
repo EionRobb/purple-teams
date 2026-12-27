@@ -845,13 +845,6 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 		
 		conv = PURPLE_CONVERSATION(chatconv);
 		
-		/* The time of the oldest message shown in this chat: should the thread turn out to be
-		 * one-to-one, teams_close_mistaken_group_chat() fetches its messages again from then. */
-		gint first_shown = GPOINTER_TO_INT(purple_conversation_get_data(conv, "first_message_time"));
-		if (composetimestamp > 0 && (first_shown == 0 || composetimestamp < first_shown)) {
-			purple_conversation_set_data(conv, "first_message_time", GINT_TO_POINTER((gint) composetimestamp));
-		}
-		
 		if (g_str_equal(messagetype_parts[0], "Control") && (g_str_equal(messagetype_parts[1], "ClearTyping") || g_str_equal(messagetype_parts[1], "Typing"))) {
 			PurpleChatUserFlags cbflags;
 			PurpleChatUser *cb;
@@ -1678,43 +1671,42 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 		purple_account_set_int(sa->account, "last_message_timestamp", composetimestamp);
 }
 
-static void teams_fetch_conv_history_pages(TeamsAccount *sa, const gchar *convname, gint since, gint max_pages);
-
-static gboolean
-teams_dedup_key_of_thread(gpointer key, gpointer value, gpointer prefix)
-{
-	(void) value;
-	return g_str_has_prefix(key, prefix);
-}
-
 /* The thread id was shown as a group chat, by messages that came before we knew that it is a
- * one-to-one chat. Closes that group chat and fetches what it showed again, which now goes to
- * the IM: without that, those messages went with the chat, and so did a picture of theirs that
- * was still being fetched, as it looks for the chat it belongs to. The dedup keys of the thread
- * are forgotten first, or process_message_resource() would drop every message of it as a repeat
- * (they start with the thread's id, see there). */
+ * one-to-one chat with buddyid. Moves what that chat showed to the IM, oldest first, and closes
+ * it. Nothing is fetched again for this, so nothing can come back short or twice, and the dedup
+ * keys of the thread stay as they are. A picture still being fetched for the chat follows it:
+ * see teams_img_msg_context_find_conv(). */
 static void
-teams_close_mistaken_group_chat(TeamsAccount *sa, const gchar *id)
+teams_close_mistaken_group_chat(TeamsAccount *sa, const gchar *id, const gchar *buddyid)
 {
 	PurpleChatConversation *chatconv = purple_conversations_find_chat_with_account(id, sa->account);
-	gint first_shown;
+	PurpleIMConversation *imconv = NULL;
+	GList *l;
 
 	if (chatconv == NULL) {
 		return;
 	}
-	first_shown = GPOINTER_TO_INT(purple_conversation_get_data(PURPLE_CONVERSATION(chatconv), "first_message_time"));
-	purple_conversation_destroy(PURPLE_CONVERSATION(chatconv));
 
-	if (first_shown > 0) {
-		if (sa->received_messages_hash != NULL) {
-			gchar *prefix = g_strconcat(id, "|", NULL);
-			g_hash_table_foreach_remove(sa->received_messages_hash, teams_dedup_key_of_thread, prefix);
-			g_free(prefix);
+	/* the history has the newest message first */
+	for (l = g_list_last(purple_conversation_get_message_history(PURPLE_CONVERSATION(chatconv))); l != NULL; l = l->prev) {
+		PurpleMessage *msg = l->data;
+
+		if (imconv == NULL) {
+			imconv = purple_conversations_find_im_with_account(buddyid, sa->account);
 		}
-		/* Every page back to that time, however many: the chat they were in is gone.
-		 * The fetch leaves out the second it is given. */
-		teams_fetch_conv_history_pages(sa, id, first_shown - 1, 0);
+		if (imconv == NULL) {
+			imconv = purple_im_conversation_new(sa->account, buddyid);
+		}
+#if PURPLE_VERSION_CHECK(3, 0, 0)
+		purple_conversation_write_message(PURPLE_CONVERSATION(imconv), msg);
+#else
+		/* our own messages are written with the buddy's name in an IM, see process_message_resource() */
+		purple_conversation_write(PURPLE_CONVERSATION(imconv), (msg->flags & PURPLE_MESSAGE_SEND) ? buddyid : msg->who,
+			msg->what, msg->flags, msg->when);
+#endif
 	}
+
+	purple_conversation_destroy(PURPLE_CONVERSATION(chatconv));
 }
 
 static void
@@ -1765,7 +1757,7 @@ process_conversation_resource(TeamsAccount *sa, JsonObject *resource)
 				 * was shown as a group chat: process_message_resource() tells the two apart by
 				 * chat_to_buddy_lookup, which is only filled here. Show it as an IM instead, as
 				 * process_thread_resource() does. */
-				teams_close_mistaken_group_chat(sa, id);
+				teams_close_mistaken_group_chat(sa, id, buddyid);
 				
 				g_free(buddyid);
 			}
@@ -1813,7 +1805,7 @@ process_thread_resource(TeamsAccount *sa, JsonObject *resource)
 					g_hash_table_insert(sa->buddy_to_chat_lookup, g_strdup(buddyid), g_strdup(id));
 					g_hash_table_insert(sa->chat_to_buddy_lookup, g_strdup(id), g_strdup(buddyid));
 
-					teams_close_mistaken_group_chat(sa, id);
+					teams_close_mistaken_group_chat(sa, id, buddyid);
 				}
 			}
 		}
@@ -2202,30 +2194,10 @@ teams_get_conversation_history_since(TeamsAccount *sa, const gchar *convname, gi
 typedef struct {
 	gchar  *convname;
 	gint    since;        /* original earliest timestamp (seconds) */
-	gint64  end_before;   /* the oldest time seen so far (ms); the next page ends with it. 0 = no limit */
+	gint    end_before;   /* exclusive upper bound (seconds); 0 = no limit */
 	gint    page_count;   /* safety counter */
-	gint    max_pages;    /* stop after this many further pages; 0 = go on while the pages get older */
 	GSList *all_messages; /* json_object_ref'd JsonObject*, accumulated across pages */
 } TeamsHistoryFetchData;
-
-/* A composetime in milliseconds: the whole seconds given, and the fraction read from the string. */
-static gint64
-teams_composetime_ms(const gchar *composetime, gint seconds)
-{
-	const gchar *dot = composetime != NULL ? strrchr(composetime, '.') : NULL;
-	gint64 ms = 0;
-	gint digits;
-
-	for (digits = 0; digits < 3; digits++) {
-		ms *= 10;
-		if (dot != NULL && g_ascii_isdigit(dot[1 + digits])) {
-			ms += dot[1 + digits] - '0';
-		} else {
-			dot = NULL;
-		}
-	}
-	return (gint64) seconds * 1000 + ms;
-}
 
 static gint
 compare_message_composetime(gconstpointer a, gconstpointer b)
@@ -2249,7 +2221,6 @@ teams_got_conv_history_paginated(TeamsAccount *sa, JsonNode *node, gpointer user
 	JsonArray  *messages;
 	gint index, length;
 	gint oldest_ts = 0;
-	gint64 oldest_ms = 0;
 	gboolean fetch_next = FALSE;
 
 	if (node != NULL && json_node_get_node_type(node) == JSON_NODE_OBJECT) {
@@ -2264,10 +2235,8 @@ teams_got_conv_history_paginated(TeamsAccount *sa, JsonNode *node, gpointer user
 			gint         composetimestamp = (gint) purple_str_to_time(composetime, TRUE, NULL, NULL, NULL);
 
 			// The last element (highest index) is the oldest in a newest-first array.
-			if (index == length - 1) {
+			if (index == length - 1)
 				oldest_ts = composetimestamp;
-				oldest_ms = teams_composetime_ms(composetime, composetimestamp);
-			}
 
 			if (composetimestamp > fetch->since) {
 				json_object_ref(message);
@@ -2279,14 +2248,14 @@ teams_got_conv_history_paginated(TeamsAccount *sa, JsonNode *node, gpointer user
 		 // - we received a full page (more messages likely exist)
 		 // - the oldest message is still within our target window
 		 // - we haven't hit the safety page limit
-		 // - we're making progress (oldest_ms < end_before, so we're not stuck on
+		 // - we're making progress (oldest_ts < end_before, so we're not stuck on
 		 //    the same window. If the server ignores endTime it will return the
-		 //    same page and oldest_ms won't be less than the end_before we sent,
+		 //    same page and oldest_ts won't be less than the end_before we sent,
 		 //    stopping the loop cleanly)
 		fetch_next = (length == TEAMS_HISTORY_PAGE_SIZE
 				&& oldest_ts > fetch->since
-				&& (fetch->max_pages == 0 || fetch->page_count < fetch->max_pages)
-				&& (fetch->end_before == 0 || oldest_ms < fetch->end_before));
+				&& fetch->page_count < TEAMS_HISTORY_MAX_PAGES
+				&& (fetch->end_before == 0 || oldest_ts < fetch->end_before));
 
 		if (fetch_next) {
 			TeamsHistoryFetchData *next = g_new0(TeamsHistoryFetchData, 1);
@@ -2294,21 +2263,18 @@ teams_got_conv_history_paginated(TeamsAccount *sa, JsonNode *node, gpointer user
 
 			next->convname     = g_strdup(fetch->convname);
 			next->since        = fetch->since;
-			next->end_before   = oldest_ms;
+			next->end_before   = oldest_ts;
 			next->page_count   = fetch->page_count + 1;
-			next->max_pages    = fetch->max_pages;
 			next->all_messages = fetch->all_messages; /* transfer ownership */
 			fetch->all_messages = NULL;
 
 			url = g_strdup_printf(
 				TEAMS_CONTACTS_PATH_PREFIX "/v1/users/ME/conversations/%s/messages"
-				"?startTime=%d000&endTime=%" G_GINT64_FORMAT "&pageSize=%d"
+				"?startTime=%d000&endTime=%d000&pageSize=%d"
 				"&view=msnp24Equivalent&targetType=Passport|Skype|Lync|Thread|PSTN|Agent",
 				purple_url_encode(next->convname),
 				next->since,
-				/* up to and with that millisecond: more messages of it may be on the next
-				 * page. Those already seen come again and are dropped as repeats. */
-				next->end_before,
+				next->end_before - 1,
 				TEAMS_HISTORY_PAGE_SIZE);
 
 			teams_post_or_get(sa, TEAMS_METHOD_GET | TEAMS_METHOD_SSL,
@@ -2334,8 +2300,8 @@ teams_got_conv_history_paginated(TeamsAccount *sa, JsonNode *node, gpointer user
 	g_free(fetch);
 }
 
-static void
-teams_fetch_conv_history_pages(TeamsAccount *sa, const gchar *convname, gint since, gint max_pages)
+void
+teams_fetch_conv_history_paginated(TeamsAccount *sa, const gchar *convname, gint since)
 {
 	TeamsHistoryFetchData *fetch = g_new0(TeamsHistoryFetchData, 1);
 	gchar *url;
@@ -2344,7 +2310,6 @@ teams_fetch_conv_history_pages(TeamsAccount *sa, const gchar *convname, gint sin
 	fetch->since      = since;
 	fetch->end_before = 0;
 	fetch->page_count = 0;
-	fetch->max_pages  = max_pages;
 
 	url = g_strdup_printf(
 		TEAMS_CONTACTS_PATH_PREFIX "/v1/users/ME/conversations/%s/messages"
@@ -2358,12 +2323,6 @@ teams_fetch_conv_history_pages(TeamsAccount *sa, const gchar *convname, gint sin
 			TEAMS_CONTACTS_HOST, url, NULL,
 			teams_got_conv_history_paginated, fetch, TRUE);
 	g_free(url);
-}
-
-void
-teams_fetch_conv_history_paginated(TeamsAccount *sa, const gchar *convname, gint since)
-{
-	teams_fetch_conv_history_pages(sa, convname, since, TEAMS_HISTORY_MAX_PAGES);
 }
 
 void
