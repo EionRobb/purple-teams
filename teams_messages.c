@@ -845,6 +845,13 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 		
 		conv = PURPLE_CONVERSATION(chatconv);
 		
+		/* The time of the oldest message shown in this chat: should the thread turn out to be
+		 * one-to-one, teams_close_mistaken_group_chat() fetches its messages again from then. */
+		gint first_shown = GPOINTER_TO_INT(purple_conversation_get_data(conv, "first_message_time"));
+		if (composetimestamp > 0 && (first_shown == 0 || composetimestamp < first_shown)) {
+			purple_conversation_set_data(conv, "first_message_time", GINT_TO_POINTER((gint) composetimestamp));
+		}
+		
 		if (g_str_equal(messagetype_parts[0], "Control") && (g_str_equal(messagetype_parts[1], "ClearTyping") || g_str_equal(messagetype_parts[1], "Typing"))) {
 			PurpleChatUserFlags cbflags;
 			PurpleChatUser *cb;
@@ -1671,6 +1678,41 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 		purple_account_set_int(sa->account, "last_message_timestamp", composetimestamp);
 }
 
+static gboolean
+teams_dedup_key_of_thread(gpointer key, gpointer value, gpointer prefix)
+{
+	(void) value;
+	return g_str_has_prefix(key, prefix);
+}
+
+/* The thread id was shown as a group chat, by messages that came before we knew that it is a
+ * one-to-one chat. Closes that group chat and fetches what it showed again, which now goes to
+ * the IM: without that, those messages went with the chat, and so did a picture of theirs that
+ * was still being fetched, as it looks for the chat it belongs to. The dedup keys of the thread
+ * are forgotten first, or process_message_resource() would drop every message of it as a repeat
+ * (they start with the thread's id, see there). */
+static void
+teams_close_mistaken_group_chat(TeamsAccount *sa, const gchar *id)
+{
+	PurpleChatConversation *chatconv = purple_conversations_find_chat_with_account(id, sa->account);
+	gint first_shown;
+
+	if (chatconv == NULL) {
+		return;
+	}
+	first_shown = GPOINTER_TO_INT(purple_conversation_get_data(PURPLE_CONVERSATION(chatconv), "first_message_time"));
+	purple_conversation_destroy(PURPLE_CONVERSATION(chatconv));
+
+	if (first_shown > 0) {
+		if (sa->received_messages_hash != NULL) {
+			gchar *prefix = g_strconcat(id, "|", NULL);
+			g_hash_table_foreach_remove(sa->received_messages_hash, teams_dedup_key_of_thread, prefix);
+			g_free(prefix);
+		}
+		teams_get_conversation_history_since(sa, id, first_shown);
+	}
+}
+
 static void
 process_conversation_resource(TeamsAccount *sa, JsonObject *resource)
 {
@@ -1717,12 +1759,9 @@ process_conversation_resource(TeamsAccount *sa, JsonObject *resource)
 				
 				/* A message for this thread that came before we knew it was a one-to-one chat
 				 * was shown as a group chat: process_message_resource() tells the two apart by
-				 * chat_to_buddy_lookup, which is only filled here. Close that group chat, so the
-				 * next message opens an IM, as process_thread_resource() does. */
-				PurpleChatConversation *chatconv = purple_conversations_find_chat_with_account(id, sa->account);
-				if (chatconv != NULL) {
-					purple_conversation_destroy(PURPLE_CONVERSATION(chatconv));
-				}
+				 * chat_to_buddy_lookup, which is only filled here. Show it as an IM instead, as
+				 * process_thread_resource() does. */
+				teams_close_mistaken_group_chat(sa, id);
 				
 				g_free(buddyid);
 			}
@@ -1770,10 +1809,7 @@ process_thread_resource(TeamsAccount *sa, JsonObject *resource)
 					g_hash_table_insert(sa->buddy_to_chat_lookup, g_strdup(buddyid), g_strdup(id));
 					g_hash_table_insert(sa->chat_to_buddy_lookup, g_strdup(id), g_strdup(buddyid));
 
-					PurpleChatConversation *conv = purple_conversations_find_chat_with_account(id, sa->account);
-					if (conv != NULL) {
-						purple_conversation_destroy(PURPLE_CONVERSATION(conv));
-					}
+					teams_close_mistaken_group_chat(sa, id);
 				}
 			}
 		}
