@@ -1671,6 +1671,44 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 		purple_account_set_int(sa->account, "last_message_timestamp", composetimestamp);
 }
 
+/* The thread id was shown as a group chat, by messages that came before we knew that it is a
+ * one-to-one chat with buddyid. Moves what that chat showed to the IM, oldest first, and closes
+ * it. Nothing is fetched again for this, so nothing can come back short or twice, and the dedup
+ * keys of the thread stay as they are. A picture still being fetched for the chat follows it:
+ * see teams_img_msg_context_find_conv(). */
+static void
+teams_close_mistaken_group_chat(TeamsAccount *sa, const gchar *id, const gchar *buddyid)
+{
+	PurpleChatConversation *chatconv = purple_conversations_find_chat_with_account(id, sa->account);
+	PurpleIMConversation *imconv = NULL;
+	GList *l;
+
+	if (chatconv == NULL) {
+		return;
+	}
+
+	/* the history has the newest message first */
+	for (l = g_list_last(purple_conversation_get_message_history(PURPLE_CONVERSATION(chatconv))); l != NULL; l = l->prev) {
+		PurpleMessage *msg = l->data;
+
+		if (imconv == NULL) {
+			imconv = purple_conversations_find_im_with_account(buddyid, sa->account);
+		}
+		if (imconv == NULL) {
+			imconv = purple_im_conversation_new(sa->account, buddyid);
+		}
+#if PURPLE_VERSION_CHECK(3, 0, 0)
+		purple_conversation_write_message(PURPLE_CONVERSATION(imconv), msg);
+#else
+		/* our own messages are written with the buddy's name in an IM, see process_message_resource() */
+		purple_conversation_write(PURPLE_CONVERSATION(imconv), (msg->flags & PURPLE_MESSAGE_SEND) ? buddyid : msg->who,
+			msg->what, msg->flags, msg->when);
+#endif
+	}
+
+	purple_conversation_destroy(PURPLE_CONVERSATION(chatconv));
+}
+
 static void
 process_conversation_resource(TeamsAccount *sa, JsonObject *resource)
 {
@@ -1714,6 +1752,12 @@ process_conversation_resource(TeamsAccount *sa, JsonObject *resource)
 				
 				g_hash_table_insert(sa->buddy_to_chat_lookup, g_strdup(buddyid), g_strdup(id));
 				g_hash_table_insert(sa->chat_to_buddy_lookup, g_strdup(id), g_strdup(buddyid));
+				
+				/* A message for this thread that came before we knew it was a one-to-one chat
+				 * was shown as a group chat: process_message_resource() tells the two apart by
+				 * chat_to_buddy_lookup, which is only filled here. Show it as an IM instead, as
+				 * process_thread_resource() does. */
+				teams_close_mistaken_group_chat(sa, id, buddyid);
 				
 				g_free(buddyid);
 			}
@@ -1761,10 +1805,7 @@ process_thread_resource(TeamsAccount *sa, JsonObject *resource)
 					g_hash_table_insert(sa->buddy_to_chat_lookup, g_strdup(buddyid), g_strdup(id));
 					g_hash_table_insert(sa->chat_to_buddy_lookup, g_strdup(id), g_strdup(buddyid));
 
-					PurpleChatConversation *conv = purple_conversations_find_chat_with_account(id, sa->account);
-					if (conv != NULL) {
-						purple_conversation_destroy(PURPLE_CONVERSATION(conv));
-					}
+					teams_close_mistaken_group_chat(sa, id, buddyid);
 				}
 			}
 		}

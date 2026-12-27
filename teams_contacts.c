@@ -380,8 +380,31 @@ teams_img_msg_context_find_conv(SkypeImgMsgContext *ctx)
 {
 	if (ctx->conv_name == NULL)
 		return NULL;
-	if (ctx->conv_is_chat)
-		return PURPLE_CONVERSATION(purple_conversations_find_chat_with_account(ctx->conv_name, ctx->account));
+	if (ctx->conv_is_chat) {
+		PurpleChatConversation *chatconv = purple_conversations_find_chat_with_account(ctx->conv_name, ctx->account);
+		PurpleConnection *pc;
+		TeamsAccount *sa;
+		const gchar *buddyid;
+
+		if (chatconv != NULL)
+			return PURPLE_CONVERSATION(chatconv);
+
+		/* A one-to-one thread shown as a group chat at first has moved to its IM since:
+		 * see teams_close_mistaken_group_chat() */
+		pc = purple_account_get_connection(ctx->account);
+		sa = pc != NULL ? purple_connection_get_protocol_data(pc) : NULL;
+		if (sa == NULL || !teams_account_is_live(sa) || sa->chat_to_buddy_lookup == NULL)
+			return NULL;
+		buddyid = g_hash_table_lookup(sa->chat_to_buddy_lookup, ctx->conv_name);
+		if (buddyid == NULL)
+			return NULL;
+		/* The chat may have shown nothing yet (a picture as the thread's first message is
+		 * written when it has arrived), and then nothing opened the IM */
+		PurpleIMConversation *imconv = purple_conversations_find_im_with_account(buddyid, ctx->account);
+		if (imconv == NULL)
+			imconv = purple_im_conversation_new(ctx->account, buddyid);
+		return PURPLE_CONVERSATION(imconv);
+	}
 	return PURPLE_CONVERSATION(purple_conversations_find_im_with_account(ctx->conv_name, ctx->account));
 }
 
