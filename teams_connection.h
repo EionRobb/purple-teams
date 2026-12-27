@@ -46,6 +46,13 @@ struct _TeamsConnection {
 	TeamsProxyCallbackErrorFunc error_callback;
 };
 
+/* Takes the tenant's service addresses from the regionGtms object of the authz response;
+ * NULL forgets them. */
+void teams_region_services_set(TeamsAccount *sa, JsonObject *region_gtms);
+/* The path as this tenant's region has it: the compiled-in paths name the APAC region.
+ * Free the result. */
+gchar *teams_region_url_path(TeamsAccount *sa, const gchar *path);
+
 TeamsConnection *teams_post_or_get(TeamsAccount *sa, TeamsMethod method,
 		const gchar *host, const gchar *url, const gchar *postdata,
 		TeamsProxyCallbackFunc callback_func, gpointer user_data,

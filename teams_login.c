@@ -217,6 +217,7 @@ teams_login_did_got_api_skypetoken(PurpleHttpConnection *http_conn, PurpleHttpRe
 	} else {
 		sa->region = NULL;
 	}
+	teams_region_services_set(sa, json_object_has_member(obj, "regionGtms") ? json_object_get_object_member(obj, "regionGtms") : NULL);
 
 	teams_do_all_the_things(sa);
 
