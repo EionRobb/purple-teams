@@ -1715,6 +1715,15 @@ process_conversation_resource(TeamsAccount *sa, JsonObject *resource)
 				g_hash_table_insert(sa->buddy_to_chat_lookup, g_strdup(buddyid), g_strdup(id));
 				g_hash_table_insert(sa->chat_to_buddy_lookup, g_strdup(id), g_strdup(buddyid));
 				
+				/* A message for this thread that came before we knew it was a one-to-one chat
+				 * was shown as a group chat: process_message_resource() tells the two apart by
+				 * chat_to_buddy_lookup, which is only filled here. Close that group chat, so the
+				 * next message opens an IM, as process_thread_resource() does. */
+				PurpleChatConversation *chatconv = purple_conversations_find_chat_with_account(id, sa->account);
+				if (chatconv != NULL) {
+					purple_conversation_destroy(PURPLE_CONVERSATION(chatconv));
+				}
+				
 				g_free(buddyid);
 			}
 		}
