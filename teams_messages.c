@@ -1678,6 +1678,8 @@ process_message_resource(TeamsAccount *sa, JsonObject *resource)
 		purple_account_set_int(sa->account, "last_message_timestamp", composetimestamp);
 }
 
+static void teams_fetch_conv_history_pages(TeamsAccount *sa, const gchar *convname, gint since, gint max_pages);
+
 static gboolean
 teams_dedup_key_of_thread(gpointer key, gpointer value, gpointer prefix)
 {
@@ -1709,8 +1711,9 @@ teams_close_mistaken_group_chat(TeamsAccount *sa, const gchar *id)
 			g_hash_table_foreach_remove(sa->received_messages_hash, teams_dedup_key_of_thread, prefix);
 			g_free(prefix);
 		}
-		/* every page back to that time; the fetch leaves out the second it is given */
-		teams_fetch_conv_history_paginated(sa, id, first_shown - 1);
+		/* Every page back to that time, however many: the chat they were in is gone.
+		 * The fetch leaves out the second it is given. */
+		teams_fetch_conv_history_pages(sa, id, first_shown - 1, 0);
 	}
 }
 
@@ -2199,8 +2202,9 @@ teams_get_conversation_history_since(TeamsAccount *sa, const gchar *convname, gi
 typedef struct {
 	gchar  *convname;
 	gint    since;        /* original earliest timestamp (seconds) */
-	gint    end_before;   /* exclusive upper bound (seconds); 0 = no limit */
+	gint    end_before;   /* the oldest second seen so far; the next page ends with it. 0 = no limit */
 	gint    page_count;   /* safety counter */
+	gint    max_pages;    /* stop after this many further pages; 0 = go on while the pages get older */
 	GSList *all_messages; /* json_object_ref'd JsonObject*, accumulated across pages */
 } TeamsHistoryFetchData;
 
@@ -2259,7 +2263,7 @@ teams_got_conv_history_paginated(TeamsAccount *sa, JsonNode *node, gpointer user
 		 //    stopping the loop cleanly)
 		fetch_next = (length == TEAMS_HISTORY_PAGE_SIZE
 				&& oldest_ts > fetch->since
-				&& fetch->page_count < TEAMS_HISTORY_MAX_PAGES
+				&& (fetch->max_pages == 0 || fetch->page_count < fetch->max_pages)
 				&& (fetch->end_before == 0 || oldest_ts < fetch->end_before));
 
 		if (fetch_next) {
@@ -2270,16 +2274,19 @@ teams_got_conv_history_paginated(TeamsAccount *sa, JsonNode *node, gpointer user
 			next->since        = fetch->since;
 			next->end_before   = oldest_ts;
 			next->page_count   = fetch->page_count + 1;
+			next->max_pages    = fetch->max_pages;
 			next->all_messages = fetch->all_messages; /* transfer ownership */
 			fetch->all_messages = NULL;
 
 			url = g_strdup_printf(
 				TEAMS_CONTACTS_PATH_PREFIX "/v1/users/ME/conversations/%s/messages"
-				"?startTime=%d000&endTime=%d000&pageSize=%d"
+				"?startTime=%d000&endTime=%d999&pageSize=%d"
 				"&view=msnp24Equivalent&targetType=Passport|Skype|Lync|Thread|PSTN|Agent",
 				purple_url_encode(next->convname),
 				next->since,
-				next->end_before - 1,
+				/* to the end of that second: more messages of it may be on the next page.
+				 * Those already seen come again and are dropped as repeats. */
+				next->end_before,
 				TEAMS_HISTORY_PAGE_SIZE);
 
 			teams_post_or_get(sa, TEAMS_METHOD_GET | TEAMS_METHOD_SSL,
@@ -2305,8 +2312,8 @@ teams_got_conv_history_paginated(TeamsAccount *sa, JsonNode *node, gpointer user
 	g_free(fetch);
 }
 
-void
-teams_fetch_conv_history_paginated(TeamsAccount *sa, const gchar *convname, gint since)
+static void
+teams_fetch_conv_history_pages(TeamsAccount *sa, const gchar *convname, gint since, gint max_pages)
 {
 	TeamsHistoryFetchData *fetch = g_new0(TeamsHistoryFetchData, 1);
 	gchar *url;
@@ -2315,6 +2322,7 @@ teams_fetch_conv_history_paginated(TeamsAccount *sa, const gchar *convname, gint
 	fetch->since      = since;
 	fetch->end_before = 0;
 	fetch->page_count = 0;
+	fetch->max_pages  = max_pages;
 
 	url = g_strdup_printf(
 		TEAMS_CONTACTS_PATH_PREFIX "/v1/users/ME/conversations/%s/messages"
@@ -2328,6 +2336,12 @@ teams_fetch_conv_history_paginated(TeamsAccount *sa, const gchar *convname, gint
 			TEAMS_CONTACTS_HOST, url, NULL,
 			teams_got_conv_history_paginated, fetch, TRUE);
 	g_free(url);
+}
+
+void
+teams_fetch_conv_history_paginated(TeamsAccount *sa, const gchar *convname, gint since)
+{
+	teams_fetch_conv_history_pages(sa, convname, since, TEAMS_HISTORY_MAX_PAGES);
 }
 
 void
