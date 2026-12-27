@@ -2202,11 +2202,30 @@ teams_get_conversation_history_since(TeamsAccount *sa, const gchar *convname, gi
 typedef struct {
 	gchar  *convname;
 	gint    since;        /* original earliest timestamp (seconds) */
-	gint    end_before;   /* the oldest second seen so far; the next page ends with it. 0 = no limit */
+	gint64  end_before;   /* the oldest time seen so far (ms); the next page ends with it. 0 = no limit */
 	gint    page_count;   /* safety counter */
 	gint    max_pages;    /* stop after this many further pages; 0 = go on while the pages get older */
 	GSList *all_messages; /* json_object_ref'd JsonObject*, accumulated across pages */
 } TeamsHistoryFetchData;
+
+/* A composetime in milliseconds: the whole seconds given, and the fraction read from the string. */
+static gint64
+teams_composetime_ms(const gchar *composetime, gint seconds)
+{
+	const gchar *dot = composetime != NULL ? strrchr(composetime, '.') : NULL;
+	gint64 ms = 0;
+	gint digits;
+
+	for (digits = 0; digits < 3; digits++) {
+		ms *= 10;
+		if (dot != NULL && g_ascii_isdigit(dot[1 + digits])) {
+			ms += dot[1 + digits] - '0';
+		} else {
+			dot = NULL;
+		}
+	}
+	return (gint64) seconds * 1000 + ms;
+}
 
 static gint
 compare_message_composetime(gconstpointer a, gconstpointer b)
@@ -2230,6 +2249,7 @@ teams_got_conv_history_paginated(TeamsAccount *sa, JsonNode *node, gpointer user
 	JsonArray  *messages;
 	gint index, length;
 	gint oldest_ts = 0;
+	gint64 oldest_ms = 0;
 	gboolean fetch_next = FALSE;
 
 	if (node != NULL && json_node_get_node_type(node) == JSON_NODE_OBJECT) {
@@ -2244,8 +2264,10 @@ teams_got_conv_history_paginated(TeamsAccount *sa, JsonNode *node, gpointer user
 			gint         composetimestamp = (gint) purple_str_to_time(composetime, TRUE, NULL, NULL, NULL);
 
 			// The last element (highest index) is the oldest in a newest-first array.
-			if (index == length - 1)
+			if (index == length - 1) {
 				oldest_ts = composetimestamp;
+				oldest_ms = teams_composetime_ms(composetime, composetimestamp);
+			}
 
 			if (composetimestamp > fetch->since) {
 				json_object_ref(message);
@@ -2257,14 +2279,14 @@ teams_got_conv_history_paginated(TeamsAccount *sa, JsonNode *node, gpointer user
 		 // - we received a full page (more messages likely exist)
 		 // - the oldest message is still within our target window
 		 // - we haven't hit the safety page limit
-		 // - we're making progress (oldest_ts < end_before, so we're not stuck on
+		 // - we're making progress (oldest_ms < end_before, so we're not stuck on
 		 //    the same window. If the server ignores endTime it will return the
-		 //    same page and oldest_ts won't be less than the end_before we sent,
+		 //    same page and oldest_ms won't be less than the end_before we sent,
 		 //    stopping the loop cleanly)
 		fetch_next = (length == TEAMS_HISTORY_PAGE_SIZE
 				&& oldest_ts > fetch->since
 				&& (fetch->max_pages == 0 || fetch->page_count < fetch->max_pages)
-				&& (fetch->end_before == 0 || oldest_ts < fetch->end_before));
+				&& (fetch->end_before == 0 || oldest_ms < fetch->end_before));
 
 		if (fetch_next) {
 			TeamsHistoryFetchData *next = g_new0(TeamsHistoryFetchData, 1);
@@ -2272,7 +2294,7 @@ teams_got_conv_history_paginated(TeamsAccount *sa, JsonNode *node, gpointer user
 
 			next->convname     = g_strdup(fetch->convname);
 			next->since        = fetch->since;
-			next->end_before   = oldest_ts;
+			next->end_before   = oldest_ms;
 			next->page_count   = fetch->page_count + 1;
 			next->max_pages    = fetch->max_pages;
 			next->all_messages = fetch->all_messages; /* transfer ownership */
@@ -2280,12 +2302,12 @@ teams_got_conv_history_paginated(TeamsAccount *sa, JsonNode *node, gpointer user
 
 			url = g_strdup_printf(
 				TEAMS_CONTACTS_PATH_PREFIX "/v1/users/ME/conversations/%s/messages"
-				"?startTime=%d000&endTime=%d999&pageSize=%d"
+				"?startTime=%d000&endTime=%" G_GINT64_FORMAT "&pageSize=%d"
 				"&view=msnp24Equivalent&targetType=Passport|Skype|Lync|Thread|PSTN|Agent",
 				purple_url_encode(next->convname),
 				next->since,
-				/* to the end of that second: more messages of it may be on the next page.
-				 * Those already seen come again and are dropped as repeats. */
+				/* up to and with that millisecond: more messages of it may be on the next
+				 * page. Those already seen come again and are dropped as repeats. */
 				next->end_before,
 				TEAMS_HISTORY_PAGE_SIZE);
 
