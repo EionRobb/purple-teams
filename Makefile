@@ -81,6 +81,7 @@ C_FILES = \
 	teams_trouter.c \
 	teams_cards.c \
 	teams_quote.c \
+	teams_cesu8.c \
 	markdown.c \
 	libteams.c 
 PURPLE_COMPAT_FILES := purple2compat/http.c purple2compat/purple-socket.c
@@ -189,9 +190,14 @@ tests/test_call_sdp: tests/test_call_sdp.c teams_call_sdp.c
 tests/test_quote: tests/test_quote.c teams_quote.c
 	$(CC) $(CFLAGS) -I. -o $@ $^ $(LDFLAGS) $(shell $(PKG_CONFIG) glib-2.0 --cflags --libs)
 
-check: tests/test_call_sdp tests/test_quote
+# Unit test of the CESU-8 conversion (GLib only).
+tests/test_cesu8: tests/test_cesu8.c teams_cesu8.c
+	$(CC) $(CFLAGS) -I. -o $@ $^ $(LDFLAGS) $(shell $(PKG_CONFIG) glib-2.0 --cflags --libs)
+
+check: tests/test_call_sdp tests/test_quote tests/test_cesu8
 	./tests/test_call_sdp
 	./tests/test_quote
+	./tests/test_cesu8
 
 # Loopback test of the PurpleMedia engine (see docs/CALLING.md): needs libpurple built with
 # voice and video, Farstream and GStreamer; silent (audiotestsrc into fakesink).
@@ -206,5 +212,5 @@ tests/test_pmedia_novv: tests/test_pmedia_novv.c teams_call_pmedia.c teams_call_
 	$(CC) $(CFLAGS) -I. -o $@ $^ $(LDFLAGS) $(shell $(PKG_CONFIG) purple glib-2.0 gio-2.0 gmodule-2.0 gstreamer-1.0 gstreamer-rtp-1.0 --cflags --libs)
 
 clean:
-	rm -f $(TEAMS_TARGET) tests/test_call_sdp tests/test_quote tests/test_pmedia_loopback tests/test_pmedia_novv
+	rm -f $(TEAMS_TARGET) tests/test_call_sdp tests/test_quote tests/test_cesu8 tests/test_pmedia_loopback tests/test_pmedia_novv
 

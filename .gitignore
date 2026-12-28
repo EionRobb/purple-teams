@@ -11,3 +11,4 @@ libteams-personal.dll
 results/
 tests/test_call_sdp
 tests/test_quote
+tests/test_cesu8

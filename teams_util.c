@@ -17,6 +17,7 @@
  */
  
 #include "teams_util.h"
+#include "teams_cesu8.h"
 
 gchar *
 teams_string_get_chunk(const gchar *haystack, gsize len, const gchar *start, const gchar *end)
@@ -93,6 +94,14 @@ json_decode(const gchar *data, gssize len)
 {
 	JsonParser *parser = json_parser_new();
 	JsonNode *root = NULL;
+	gsize utf8_len = 0;
+	/* Emoji written as CESU-8 are not valid UTF-8: see teams_cesu8.h */
+	gchar *utf8 = teams_cesu8_to_utf8(data, len, &utf8_len);
+	
+	if (utf8 != NULL) {
+		data = utf8;
+		len = (gssize) utf8_len;
+	}
 	
 	if (!data || !json_parser_load_from_data(parser, data, len, NULL))
 	{
@@ -104,6 +113,7 @@ json_decode(const gchar *data, gssize len)
 		}
 	}
 	g_object_unref(parser);
+	g_free(utf8);
 	
 	return root;
 }
