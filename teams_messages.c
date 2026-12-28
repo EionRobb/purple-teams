@@ -219,8 +219,15 @@ teams_find_incoming_img(TeamsAccount *sa, PurpleConversation *conv, time_t msg_t
 		} else {
 			srcstr = g_datalist_get_data(&attributes, "src");
 			if (srcstr != NULL) {
-				teams_download_uri_to_conv(sa, srcstr, conv, msg_time, msg_who);
-				g_string_append(newmsg, srcstr);
+				/* The address stands in for a picture that we could not start to fetch. One
+				 * that is fetched is shown as a picture, and its address beside it showed it
+				 * twice (a Giphy GIF, for one). teams_find_protected_image_links() does the same.
+				 * BitlBee shows no pictures: it gets the link as a system message, which names
+				 * no sender, so there the address stays in the sender's message. */
+				if (!teams_download_uri_to_conv(sa, srcstr, conv, msg_time, msg_who) ||
+				    purple_strequal(purple_core_get_ui(), "BitlBee")) {
+					g_string_append(newmsg, srcstr);
+				}
 			}
 		}
 		
