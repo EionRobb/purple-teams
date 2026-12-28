@@ -578,7 +578,18 @@ teams_trouter_websocket_cb(PurpleWebsocket *ws, gpointer user_data, PurpleWebsoc
 			JsonObject *obj = json_decode_object((const gchar *) &msg[i], len - i);
 			const gchar *name = json_object_get_string_member(obj, "name"); /* NULL-safe wrapper in libteams.h */
 			if (purple_strequal(name, "trouter.message_loss")) {
-				teams_trouter_register_one(sa, "TeamsCDLWebWorker", "TeamsCDLWebWorker_1.9", sa->trouter_surl, NULL, "", NULL);
+				// The server says that it may have left messages out, five times in twenty seconds
+				// after each connect, whether or not it is answered. So answer once for all of
+				// those, and fetch what was left out, which nothing did.
+				time_t now = time(NULL);
+				if (now - sa->message_loss_time >= TEAMS_MESSAGE_LOSS_SECONDS) {
+					sa->message_loss_time = now;
+					teams_trouter_register_one(sa, "TeamsCDLWebWorker", "TeamsCDLWebWorker_1.9", sa->trouter_surl, NULL, "", NULL);
+					if (!sa->poll_in_flight) {
+						sa->poll_in_flight = TRUE;
+						teams_get_offline_history(sa);
+					}
+				}
 			}
 			if (obj) json_object_unref(obj); /* empty 5: frame decodes to NULL */
 		}

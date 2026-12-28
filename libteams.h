@@ -128,6 +128,7 @@
 
 #define TEAMS_CALENDAR_REFRESH_MINUTES 15
 #define TEAMS_PRESENCE_POLL_SECONDS 60
+#define TEAMS_MESSAGE_LOSS_SECONDS 60
 /* Personal/TFL: how often to poll for new messages (real-time Trouter push is
  * dead for consumer accounts, so this drives message delivery latency). */
 #define TEAMS_MESSAGE_POLL_SECONDS 8
@@ -279,6 +280,7 @@ struct _TeamsAccount {
 	
 	struct _PurpleWebsocket *trouter_socket;
 	gchar *trouter_surl;
+	time_t message_loss_time;    /* when a trouter.message_loss was last answered */
 	guint trouter_ping_timeout;
 	guint trouter_command_count;
 	guint trouter_registration_timeout;
