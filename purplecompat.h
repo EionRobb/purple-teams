@@ -87,9 +87,25 @@ purple_blist_node_set_transient(PurpleBlistNode *node, gboolean transient)
 #define PURPLE_CONVERSATION_UPDATE_UNSEEN  PURPLE_CONV_UPDATE_UNSEEN
 #define PurpleChatConversation             PurpleConvChat
 #define PurpleIMConversation               PurpleConvIm
+/* libpurple 2's PURPLE_CONV_CHAT() and PURPLE_CONV_IM() take no NULL: each logs a critical
+ * "assertion 'conv != NULL' failed" and then gives the NULL that libpurple 3's functions give
+ * quietly. Looking for a conversation that is not open is the usual case, so that was a line in
+ * the log for every chat of the chat list, each time the list was fetched. */
+static inline PurpleConvChat *
+teams_compat_conv_chat(PurpleConversation *conv)
+{
+	return conv != NULL ? PURPLE_CONV_CHAT(conv) : NULL;
+}
+
+static inline PurpleConvIm *
+teams_compat_conv_im(PurpleConversation *conv)
+{
+	return conv != NULL ? PURPLE_CONV_IM(conv) : NULL;
+}
+
 #define purple_conversations_find_chat_with_account(id, account) \
-		PURPLE_CONV_CHAT(purple_find_conversation_with_account(PURPLE_CONV_TYPE_CHAT, id, account))
-#define purple_conversations_find_chat(pc, id)  PURPLE_CONV_CHAT(purple_find_chat(pc, id))
+		teams_compat_conv_chat(purple_find_conversation_with_account(PURPLE_CONV_TYPE_CHAT, id, account))
+#define purple_conversations_find_chat(pc, id)  teams_compat_conv_chat(purple_find_chat(pc, id))
 #define purple_conversations_get_all            purple_get_conversations
 #define purple_conversation_get_connection      purple_conversation_get_gc
 #define purple_conversation_present_error       purple_conv_present_error
@@ -97,11 +113,11 @@ purple_blist_node_set_transient(PurpleBlistNode *node, gboolean transient)
 #define purple_chat_conversation_get_topic      purple_conv_chat_get_topic
 #define purple_chat_conversation_set_topic      purple_conv_chat_set_topic
 #define purple_conversations_find_im_with_account(name, account)  \
-		PURPLE_CONV_IM(purple_find_conversation_with_account(PURPLE_CONV_TYPE_IM, name, account))
+		teams_compat_conv_im(purple_find_conversation_with_account(PURPLE_CONV_TYPE_IM, name, account))
 #define purple_im_conversation_new(account, from) PURPLE_CONV_IM(purple_conversation_new(PURPLE_CONV_TYPE_IM, account, from))
 #define PURPLE_CONVERSATION(chatorim)         ((chatorim) == NULL ? NULL : (chatorim)->conv)
-#define PURPLE_IM_CONVERSATION(conv)          PURPLE_CONV_IM(conv)
-#define PURPLE_CHAT_CONVERSATION(conv)        PURPLE_CONV_CHAT(conv)
+#define PURPLE_IM_CONVERSATION(conv)          teams_compat_conv_im(conv)
+#define PURPLE_CHAT_CONVERSATION(conv)        teams_compat_conv_chat(conv)
 #define PURPLE_IS_IM_CONVERSATION(conv)       (purple_conversation_get_type(conv) == PURPLE_CONV_TYPE_IM)
 #define PURPLE_IS_CHAT_CONVERSATION(conv)     (purple_conversation_get_type(conv) == PURPLE_CONV_TYPE_CHAT)
 #define purple_chat_conversation_add_user     purple_conv_chat_add_user
