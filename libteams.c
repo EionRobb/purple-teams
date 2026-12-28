@@ -72,6 +72,15 @@ teams_do_all_the_things(TeamsAccount *sa)
 		}
 	}
 
+	if (sa->logged_in) {
+		// A token was renewed, which ends here as the first sign-in does. All of the below
+		// runs already and goes on with the new token: doing it again closed the push
+		// connection and made a new one, with its registrations and presence subscriptions,
+		// fetched the friend list twice and started every timer anew, about once an hour.
+		// Anything pushed while the connection was away was lost.
+		return;
+	}
+
 	if (!sa->username) {
 		teams_get_self_details(sa);
 	} else {
