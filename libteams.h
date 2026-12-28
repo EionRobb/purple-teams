@@ -128,6 +128,7 @@
 
 #define TEAMS_CALENDAR_REFRESH_MINUTES 15
 #define TEAMS_PRESENCE_POLL_SECONDS 60
+#define TEAMS_FRIEND_LIST_REFRESH_SECONDS 3600
 /* Personal/TFL: how often to poll for new messages (real-time Trouter push is
  * dead for consumer accounts, so this drives message delivery latency). */
 #define TEAMS_MESSAGE_POLL_SECONDS 8
@@ -279,6 +280,8 @@ struct _TeamsAccount {
 	
 	struct _PurpleWebsocket *trouter_socket;
 	gchar *trouter_surl;
+	gboolean trouter_renewal;    /* teams_trouter_register() runs from its five-minute timer */
+	time_t friend_list_time;     /* when teams_get_friend_list() last ran */
 	guint trouter_ping_timeout;
 	guint trouter_command_count;
 	guint trouter_registration_timeout;

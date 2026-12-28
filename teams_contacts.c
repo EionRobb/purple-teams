@@ -3130,6 +3130,8 @@ teams_get_friend_list(TeamsAccount *sa)
 		return FALSE;
 	}
 
+	sa->friend_list_time = time(NULL);
+
 #ifdef ENABLE_TEAMS_PERSONAL
 	/* Personal/TFL: consumer/TFL contacts come from the classic Skype contacts
 	 * service, not the (empty) mt/beta buddylist. Fetch them. */

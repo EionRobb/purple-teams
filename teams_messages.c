@@ -2506,6 +2506,30 @@ teams_unsubscribe_from_contact_status(TeamsAccount *sa, const gchar *who)
 // GTK main loop. This keeps the UI responsive during large snapshot updates.
 #define TEAMS_PRESENCE_BATCH_SIZE 20
 
+// Whether a buddy's status of this id is what a presence says already: not active, or active
+// with these attributes (up to two, a NULL name ends them). FALSE when it cannot be told.
+static gboolean
+teams_buddy_status_is(PurpleAccount *account, const gchar *who, const gchar *status_id, gboolean active,
+	const gchar *attr1, const gchar *value1, const gchar *attr2, const gchar *value2)
+{
+	PurpleBuddy *buddy = purple_blist_find_buddy(account, who);
+	PurpleStatus *status = buddy ? purple_presence_get_status(purple_buddy_get_presence(buddy), status_id) : NULL;
+
+	if (status == NULL || !purple_status_is_active(status) != !active) {
+		return FALSE;
+	}
+	if (!active) {
+		return TRUE;
+	}
+	if (attr1 != NULL && g_strcmp0(purple_status_get_attr_string(status, attr1), value1) != 0) {
+		return FALSE;
+	}
+	if (attr2 != NULL && g_strcmp0(purple_status_get_attr_string(status, attr2), value2) != 0) {
+		return FALSE;
+	}
+	return TRUE;
+}
+
 // Drains up to TEAMS_PRESENCE_BATCH_SIZE entries from the shared presence queue
 // per idle tick.
 //
@@ -2635,14 +2659,20 @@ teams_drain_presence_queue(gpointer user_data)
 			g_hash_table_insert(sa->presence_etag_cache, g_strdup(mri), g_strdup(etag));
 		}
 
+		// The server sends a contact's presence again and again with nothing in it that shows:
+		// a new etag for a new lastActiveTime, and a whole snapshot for each subscription. Every
+		// purple_protocol_got_user_status() and deactivate is a "buddy-status-changed" for the UI,
+		// so each of the three below is left out when the buddy has that state already.
 		JsonObject *calendarData = json_object_get_object_member(presence, "calendarData");
 		if (calendarData != NULL) {
 			gboolean isOutOfOffice = json_object_get_boolean_member(calendarData, "isOutOfOffice");
 			if (isOutOfOffice) {
 				JsonObject *outOfOfficeNote = json_object_get_object_member(calendarData, "outOfOfficeNote");
 				const gchar *message = json_object_get_string_member(outOfOfficeNote, "message");
-				purple_protocol_got_user_status(sa->account, from, TEAMS_OOO_STATUS_ID, "message", message, NULL);
-			} else {
+				if (!teams_buddy_status_is(sa->account, from, TEAMS_OOO_STATUS_ID, TRUE, "message", message, NULL, NULL)) {
+					purple_protocol_got_user_status(sa->account, from, TEAMS_OOO_STATUS_ID, "message", message, NULL);
+				}
+			} else if (!teams_buddy_status_is(sa->account, from, TEAMS_OOO_STATUS_ID, FALSE, NULL, NULL, NULL, NULL)) {
 				purple_protocol_deactivate_user_status(sa->account, from, TEAMS_OOO_STATUS_ID);
 			}
 		}
@@ -2658,8 +2688,10 @@ teams_drain_presence_queue(gpointer user_data)
 					location_name = name;
 				}
 			}
-			purple_protocol_got_user_status(sa->account, from, TEAMS_WORK_LOCATION_STATUS_ID, "location", location, "location_name", location_name, NULL);
-		} else {
+			if (!teams_buddy_status_is(sa->account, from, TEAMS_WORK_LOCATION_STATUS_ID, TRUE, "location", location, "location_name", location_name)) {
+				purple_protocol_got_user_status(sa->account, from, TEAMS_WORK_LOCATION_STATUS_ID, "location", location, "location_name", location_name, NULL);
+			}
+		} else if (!teams_buddy_status_is(sa->account, from, TEAMS_WORK_LOCATION_STATUS_ID, FALSE, NULL, NULL, NULL, NULL)) {
 			purple_protocol_deactivate_user_status(sa->account, from, TEAMS_WORK_LOCATION_STATUS_ID);
 		}
 
@@ -2690,6 +2722,14 @@ teams_drain_presence_queue(gpointer user_data)
 				const gchar *current_msg = estat ?
 				    purple_status_get_attr_string(estat, "message") : NULL;
 				if (g_strcmp0(current_msg, status_message) == 0) {
+					should_update_availability = FALSE;
+				}
+			} else {
+				// Online before and after: nothing to tell when it is the same status with the
+				// same message. Idle follows from the status, so that is the same too.
+				PurpleStatus *estat = purple_presence_get_active_status(epres);
+				if (estat != NULL && purple_strequal(purple_status_get_id(estat), availability) &&
+				    g_strcmp0(purple_status_get_attr_string(estat, "message"), status_message) == 0) {
 					should_update_availability = FALSE;
 				}
 			}

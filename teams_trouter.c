@@ -741,6 +741,7 @@ static gboolean
 teams_trouter_register(gpointer user_data)
 {
 	TeamsAccount *sa = user_data;
+	time_t now = time(NULL);
 
 	// Register the trouter path at 
 	// https://teams.microsoft.com/registrar/prod/V2/registrations
@@ -770,11 +771,23 @@ teams_trouter_register(gpointer user_data)
 	// TeamsCDLWebWorker for events and messaging (must be last!)
 	
 	// The trouter URL may have changed, so re-point all existing presence
-	// subscriptions at it before (re)fetching the friend list
-	teams_resubscribe_all_contact_statuses(sa);
+	// subscriptions at it before (re)fetching the friend list.
+	//
+	// Not when this is the five-minute renewal of the registrations below: the URL is the one
+	// the subscriptions were made with, the server answers each of them with a snapshot of
+	// every contact's presence, and the friend list takes six requests. On a phone that was
+	// most of what the plug-in sent and received. The friend list is still fetched again once
+	// an hour, for contacts and chats added elsewhere.
+	if (!sa->trouter_renewal) {
+		teams_resubscribe_all_contact_statuses(sa);
+	}
 
 	//TODO scan through buddy list and call teams_subscribe_to_contact_status instead
-	teams_get_friend_list(sa);
+	// Sign-in fetched it a moment ago, before it began the push connection that ends here: once
+	// is enough, and the subscriptions its answers ask for wait for the URL.
+	if (now - sa->friend_list_time >= TEAMS_FRIEND_LIST_REFRESH_SECONDS) {
+		teams_get_friend_list(sa);
+	}
 
 #ifdef ENABLE_TEAMS_PERSONAL
 	/* Personal/TFL CALLING: a captured teams.live.com web-client registration shows personal Teams
@@ -821,6 +834,19 @@ teams_trouter_register(gpointer user_data)
 
 
 	return TRUE;
+}
+
+/* The timer's entry: the registrations again, see teams_trouter_register(). */
+static gboolean
+teams_trouter_renew(gpointer user_data)
+{
+	TeamsAccount *sa = user_data;
+	gboolean again;
+
+	sa->trouter_renewal = TRUE;
+	again = teams_trouter_register(sa);
+	sa->trouter_renewal = FALSE;
+	return again;
 }
 
 static void
@@ -905,7 +931,7 @@ teams_trouter_sessionid_cb(PurpleHttpConnection *http_conn, PurpleHttpResponse *
 	 * with NOTHING reaching our trouter at all: the SkypeSpacesWeb/TFL calling registration had
 	 * gone stale well before 24h. Renewing every 5 minutes gives comfortable margin under that
 	 * observed window without spamming the registrar. */
-	sa->trouter_registration_timeout = purple_timeout_add_seconds(300, teams_trouter_register, sa);
+	sa->trouter_registration_timeout = purple_timeout_add_seconds(300, teams_trouter_renew, sa);
 
 	json_object_unref(obj);
 	g_strfreev(node_parts);
