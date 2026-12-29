@@ -78,6 +78,10 @@ teams_do_all_the_things(TeamsAccount *sa)
 		// connection and made a new one, with its registrations and presence subscriptions,
 		// fetched the friend list twice and started every timer anew, about once an hour.
 		// Anything pushed while the connection was away was lost.
+		//
+		// The presence subscriptions do not go on, though: the server stops sending for them
+		// when the token they were made with runs out. So those are made again.
+		teams_resubscribe_all_contact_statuses(sa);
 		return;
 	}
 
